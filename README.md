@@ -119,6 +119,51 @@ class HybridRuleAndRpcLlm extends BaseWorkflowLlmClient {
 
 也可使用快捷工厂 `createWorkflowLlmClient(name, fnOrHandlers)` 一行接入，或直接使用内置的 `openaiVisionLlm()`、`geminiVisionLlm()`。
 
+## 作为 `async-exec` 的 `x-workflow` Driver 运行（统一异步控制面）
+
+除了直接 `await engine.run()`，也可以通过 `@miragari/aigc-workflow/driver` 将任意固化或动态工作流挂载进外层 `@miragari/async-exec`，获得与单步模型完全一致的 **`submit() -> 立即返回 taskId -> get/wait/cancel`** 控制面：
+
+- **零样板分享**：工作流包本身仍只需保存纯 `WorkflowSpec`，`workflowToCapability(spec)` 在加载时即时编译出 `CapabilityDef`；
+- **`#run` / `#resume` 双场景隔离**：`#run` 只暴露干净业务槽位；`#resume` 才开放 `resumeFrom` / `onlyNodeId` / `acknowledgeUnknownNodeIds`；
+- **富 UI 无损透传**：`workflowToUiSchema(spec)` 与明文 `spec` 挂在 `x-workflow-ui` / `x-workflow-spec`，经 `executor.describe()` 透传；
+- **重要**：挂载 `x-workflow` 的外层 `Executor` 必须与内层执行原子生图能力的 `Executor` 分离实例，避免共享并发槽引发嵌套死锁。
+
+```ts
+import { createExecutor, MemoryStore } from "@miragari/async-exec";
+import {
+  createWorkflowDriver,
+  registerWorkflowCapability,
+} from "@miragari/aigc-workflow/driver";
+
+// 外层控制面 Executor（与 engine 内部 router 所用的内层 Executor 保持独立）
+const outerExecutor = await createExecutor({
+  store: new MemoryStore(),
+  drivers: [
+    createWorkflowDriver({
+      engine,
+      onEvent: (runId, ev) => console.log(`[${runId}]`, ev.type),
+    }),
+  ],
+});
+
+// 一行完成 catalog 注册 + CapabilityDef 编译（含 #run / #resume 双场景）
+registerWorkflowCapability(outerExecutor, engine, mySpec);
+
+// 1. 业务调用：只传业务槽位，立即拿 taskId
+const { taskId } = await outerExecutor.submit("wf.my-poster#run", {
+  topic: "冰川极光下的钛金属机械手表",
+});
+const done = await outerExecutor.wait(taskId);
+
+// 2. 增量续跑 / 单步调试 / 人工放行 unknown
+const resumed = await outerExecutor.submit("wf.my-poster#resume", {
+  topic: "冰川极光下的钛金属机械手表",
+  resumeFrom: done!.remoteId!,
+});
+```
+
+更多架构边界、三层契约关系与后续演进路线见 [docs/ARCHITECTURE_AND_ROADMAP.md](./docs/ARCHITECTURE_AND_ROADMAP.md)。
+
 ## 持久化存储（SQLite）
 
 ```ts
@@ -141,7 +186,8 @@ npm run demo
 
 | 入口 | 说明 | 环境要求 |
 | --- | --- | --- |
-| `@miragari/aigc-workflow` | 核心引擎、规划器、校验器、签名缓存、AI 契约、内存存储、LLM 抽象 | Node >= 20 / 浏览器 / 沙箱（零 `node:*`） |
+| `@miragari/aigc-workflow` | 核心引擎、规划器、校验器、签名缓存、AI 契约、`x-workflow` Driver、内存存储、LLM 抽象 | Node >= 20 / 浏览器 / 沙箱（零 `node:*`） |
+| `@miragari/aigc-workflow/driver` | `createWorkflowDriver`、`workflowToCapability`、`createExecuteWorkflowCapability`、`registerWorkflowCapability` | Node >= 20 / 浏览器 / 沙箱（零 `node:*`） |
 | `@miragari/aigc-workflow/llm` | `BaseWorkflowLlmClient`、`createWorkflowLlmClient`、`OpenAiVisionLlm`、`GeminiVisionLlm` | Node >= 20 / 浏览器 / 沙箱 |
 | `@miragari/aigc-workflow/sqlite` | 基于内置 `node:sqlite` 的 `SqliteWorkflowStore` | Node >= 22.13 |
 

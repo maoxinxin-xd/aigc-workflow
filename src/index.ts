@@ -53,6 +53,22 @@ export {
   ArtifactExtractorRegistry,
   PassthroughAssetStore,
 } from "./artifact.js";
+export {
+  WORKFLOW_DRIVER_NAME,
+  createWorkflowDriver,
+  workflowToCapability,
+  createExecuteWorkflowCapability,
+  registerWorkflowCapability,
+  formatWorkflowPollBody,
+  type ExecuteWorkflowCapabilityOptions,
+  type WorkflowCapabilityOptions,
+  type WorkflowDriverCancelExecution,
+  type WorkflowDriverExecution,
+  type WorkflowDriverOptions,
+  type WorkflowDriverPollExecution,
+  type WorkflowDriverSubmitExecution,
+  type WorkflowPollBody,
+} from "./driver.js";
 export { MemoryRunStore, MemoryWorkflowStore } from "./store.js";
 export {
   BaseWorkflowLlmClient,

@@ -44,6 +44,10 @@
       "types": "./dist/src/sqlite-store.d.ts",
       "default": "./dist/src/sqlite-store.js"
     },
+    "./driver": {
+      "types": "./dist/src/driver.d.ts",
+      "default": "./dist/src/driver.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [

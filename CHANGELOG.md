@@ -2,6 +2,15 @@
 
 All notable changes to `@miragari/aigc-workflow` will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **`x-workflow` Driver for `@miragari/async-exec` (`src/driver.ts`, sub-export `./driver`)**:
+  - `createWorkflowDriver()` implementing `submit` / `poll` / `cancel` / `validate` / `templates` / `pollTiming` with side-channel `onEvent` streaming and orphaned `running` snapshot detection (`WORKFLOW_ORPHANED` → `unknown`).
+  - `workflowToCapability()` compiling pure `WorkflowSpec` JSON into a zero-warning `CapabilityDef` with isolated `#run` (business slots only) and `#resume` (`resumeFrom` / `onlyNodeId` / `acknowledgeUnknownNodeIds`) scenarios, `unknown` → `nextAction: "ask_user"` error mapping, and `x-workflow-ui` / `x-workflow-meta` / `x-workflow-spec` extensions.
+  - `createExecuteWorkflowCapability()` (`wf.execute#run` & `#resume`) for dynamic inline `WorkflowSpec` execution and `registerWorkflowCapability()` helper.
+- **Architecture & Roadmap documentation (`docs/ARCHITECTURE_AND_ROADMAP.md`)**: records the current architecture, contract boundaries, dual-Executor isolation rule, and planned P0–P3 roadmap (portable workflow bundle, demo integration, crash recovery attach, and optional canvas adapters).
+
 ## [0.1.0] - 2026-12-03
 
 ### Added

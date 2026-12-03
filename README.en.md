@@ -102,11 +102,23 @@ class ProgrammaticOrRpcClient extends BaseWorkflowLlmClient {
 
 Override `invokeWithImages(input)` to enable multimodal vision (`supportsVision` automatically becomes `true`), or use `createWorkflowLlmClient()`, `openaiVisionLlm()`, and `geminiVisionLlm()`.
 
+## Running as an `async-exec` `x-workflow` Driver
+
+You can mount saved or dynamic workflows onto an outer `@miragari/async-exec` Executor via `@miragari/aigc-workflow/driver` to expose a unified **`submit() -> instant taskId -> get/wait/cancel`** control plane:
+
+- `workflowToCapability(spec)` compiles pure `WorkflowSpec` JSON into a `CapabilityDef` at registration time with zero boilerplate stored in shared workflow files.
+- Clean `#run` (business slots only) vs `#resume` (`resumeFrom`, `onlyNodeId`, `acknowledgeUnknownNodeIds`) dual-scenario isolation.
+- Rich UI metadata (`x-workflow-ui`) and plaintext spec (`x-workflow-spec`) pass through `executor.describe()` via `CapabilityCard.extensions`.
+- Always use a dedicated outer `Executor` instance isolated from the inner atomic-capability `Executor` used by `aigc-router` to avoid concurrency slot deadlocks.
+
+See [docs/ARCHITECTURE_AND_ROADMAP.md](./docs/ARCHITECTURE_AND_ROADMAP.md) for architecture details and the roadmap.
+
 ## Entry Points
 
 | Entry | Description | Runtime |
 | --- | --- | --- |
-| `@miragari/aigc-workflow` | Core engine, planner, validator, signature cache, AI contracts, memory store, LLM base | Node >= 20 / Browser / Sandbox (zero `node:*`) |
+| `@miragari/aigc-workflow` | Core engine, planner, validator, signature cache, AI contracts, `x-workflow` driver, memory store, LLM base | Node >= 20 / Browser / Sandbox (zero `node:*`) |
+| `@miragari/aigc-workflow/driver` | `createWorkflowDriver`, `workflowToCapability`, `createExecuteWorkflowCapability`, `registerWorkflowCapability` | Node >= 20 / Browser / Sandbox (zero `node:*`) |
 | `@miragari/aigc-workflow/llm` | `BaseWorkflowLlmClient`, `createWorkflowLlmClient`, `OpenAiVisionLlm`, `GeminiVisionLlm` | Node >= 20 / Browser / Sandbox |
 | `@miragari/aigc-workflow/sqlite` | `SqliteWorkflowStore` powered by built-in `node:sqlite` | Node >= 22.13 |
 
