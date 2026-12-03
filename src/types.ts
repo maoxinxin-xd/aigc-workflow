@@ -1,0 +1,383 @@
+import type {
+  AigcRouter,
+  LlmUsage,
+  RouterEvent,
+  RouterTrace,
+} from "@miragari/aigc-router";
+import type { WorkflowLlmAdapter } from "./llm/types.js";
+
+export type {
+  WorkflowLlmAdapter,
+  WorkflowLlmInvokeInput,
+  WorkflowLlmOutput,
+  WorkflowLlmRequest,
+  WorkflowLlmTaskMeta,
+  WorkflowVisionImage,
+  WorkflowVisionInput,
+  WorkflowVisionInvokeInput,
+} from "./llm/types.js";
+
+export type WorkflowMediaKind = "image" | "video" | "audio" | "model3d";
+export type SlotKind = "text" | "choice" | WorkflowMediaKind;
+export type ConstantKind = "text" | WorkflowMediaKind;
+export type OutputKind = "text" | WorkflowMediaKind;
+
+export interface WorkflowAsset {
+  kind: WorkflowMediaKind;
+  /** 公网 URL、Data URL 或由 AssetStore 托管的 URI */
+  url: string;
+  /** 语义标签（例如图层名称、上游节点说明），供下游 AI-First 选图使用 */
+  label?: string;
+  width?: number;
+  height?: number;
+  durationSec?: number;
+  mimeType?: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface SlotOption {
+  value: string;
+  label: string;
+  description?: string;
+}
+
+export interface SlotPreset {
+  id: string;
+  label: string;
+  description?: string;
+  asset: WorkflowAsset;
+}
+
+export interface SlotConstraints {
+  minLength?: number;
+  maxLength?: number;
+  maxItems?: number;
+  pattern?: string;
+}
+
+export interface WorkflowSlot {
+  name: string;
+  label?: string;
+  description?: string;
+  kind: SlotKind;
+  required?: boolean;
+  /**
+   * 默认值：
+   * - text / choice：默认字符串
+   * - 媒体槽位：可填 `"preset:<presetId>"` 指向预设素材，或直接填 URL
+   */
+  default?: string;
+  /** 受限选项（适用于 choice 或带建议值的 text） */
+  options?: SlotOption[];
+  /** choice 槽位是否允许填写枚举外的自定义值（默认 false） */
+  allowCustom?: boolean;
+  /** 媒体槽位的预设素材库（如品牌 IP 角色立绘） */
+  presets?: SlotPreset[];
+  /** 媒体槽位是否允许用户/调用方自行上传，false 表示严格仅限 presets（默认 true） */
+  allowUpload?: boolean;
+  /** 是否允许传入多个媒体资产（默认 false） */
+  multiple?: boolean;
+  constraints?: SlotConstraints;
+}
+
+export interface WorkflowConstant {
+  name: string;
+  kind: ConstantKind;
+  value?: string;
+  asset?: WorkflowAsset;
+  description?: string;
+}
+
+export interface WorkflowExample {
+  intent: string;
+  slots: Record<string, unknown>;
+}
+
+export interface WorkflowMeta {
+  id: string;
+  name: string;
+  version?: string;
+  summary: string;
+  whenToUse?: string[];
+  whenNotToUse?: string[];
+  tags?: string[];
+  author?: string;
+  examples?: WorkflowExample[];
+}
+
+export interface WorkflowOutputDef {
+  name: string;
+  kind: OutputKind;
+  /** 指向任意有效祖先产出的引用，如 `{{gen_hero.outputs.0}}` 或 `{{director.fields.title}}` */
+  source: string;
+  description?: string;
+}
+
+export interface StartNode {
+  id: string;
+  type: "start";
+  title?: string;
+}
+
+export interface LlmOutputFieldDef {
+  name: string;
+  description?: string;
+}
+
+export interface LlmNode {
+  id: string;
+  type: "llm";
+  title: string;
+  system?: string;
+  /** 支持 `{{start.slots.x}}`、`{{node.text}}`、`{{node.fields.y}}` 以及媒体引用（自动走 Vision 或语义注入） */
+  prompt: string;
+  mode: "text" | "json";
+  /** mode === "json" 时建议声明，供静态校验与下游 `{{node.fields.<name>}}` 引用 */
+  outputFields?: LlmOutputFieldDef[];
+  temperature?: number;
+  maxTokens?: number;
+  /** 若引用了图片且底层 LLM 不支持 Vision，true 时报错；false（默认）降级为图片语义描述 */
+  requireVision?: boolean;
+}
+
+export interface AssetBinding {
+  /** 引用表达式，如 `{{start.slots.product}}`、`{{step1.outputs.0}}`、`{{step1.outputs.*}}` */
+  source: string;
+  /** 给下游 aigc-router 看的角色提示，如 "首帧" / "参考角色" / "底图" */
+  roleHint?: string;
+}
+
+export interface PinnedGenerateConfig {
+  address: string;
+  /** 支持在字符串值内使用 `{{...}}` 模板插值（文本或单媒体 URL），执行时 0 LLM 成本直走 router.replay() */
+  inputTemplate: Record<string, unknown>;
+}
+
+export interface GenerateNode {
+  id: string;
+  type: "generate";
+  title: string;
+  outputKind: WorkflowMediaKind;
+  /** 核心自然语言意图/提示词模板，支持 `{{...}}` */
+  prompt: string;
+  /** 附加要求模板（如比例、分辨率、时长、风格、去水印），自然语言描述 */
+  requirements?: string;
+  /** 可选显式绑定上游媒体资产及 roleHint；写在 prompt 里的媒体引用也会自动收集 */
+  assetBindings?: AssetBinding[];
+  /** 可选目标能力或场景，透传给 aigc-router（如 "image.seedream-5-5" 或 "image.seedream-5-5#rgba"） */
+  target?: string;
+  routeHints?: string;
+  compileHints?: string;
+  allowPromptRewrite?: boolean;
+  allowFallback?: boolean;
+  waitTimeoutMs?: number;
+  /** 确定性锁定：存在时跳过 AI 路由与拼参，直接走 router.replay() */
+  pinned?: PinnedGenerateConfig;
+}
+
+export interface EndNode {
+  id: string;
+  type: "end";
+  title?: string;
+}
+
+export type WorkflowNode = StartNode | LlmNode | GenerateNode | EndNode;
+
+export interface WorkflowEdge {
+  from: string;
+  to: string;
+}
+
+export interface WorkflowUiMetadata {
+  positions?: Record<string, { x: number; y: number }>;
+  viewport?: { x: number; y: number; zoom: number };
+}
+
+export interface WorkflowSpec {
+  format: "aigc-workflow";
+  version: 1;
+  meta: WorkflowMeta;
+  slots: WorkflowSlot[];
+  constants?: WorkflowConstant[];
+  nodes: WorkflowNode[];
+  edges: WorkflowEdge[];
+  outputs: WorkflowOutputDef[];
+  /** 纯展示元数据，不参与节点内容签名计算 */
+  ui?: WorkflowUiMetadata;
+}
+
+/** 外部调用方传入的原始插槽值 */
+export type SlotInputValue =
+  | string
+  | WorkflowAsset
+  | WorkflowAsset[]
+  | string[];
+
+export interface ResolvedSlotValue {
+  name: string;
+  kind: SlotKind;
+  text?: string;
+  assets?: WorkflowAsset[];
+  presetId?: string;
+}
+
+export interface MissingSlotPrompt {
+  slotName: string;
+  label: string;
+  kind: SlotKind;
+  question: string;
+  options?: SlotOption[];
+  presets?: Array<{ id: string; label: string; description?: string }>;
+  allowCustom?: boolean;
+  allowUpload?: boolean;
+}
+
+export interface NodeOutput {
+  text?: string;
+  fields?: Record<string, unknown>;
+  assets: WorkflowAsset[];
+  /** 保留原始上游返回，便于排障或高级后处理 */
+  raw?: unknown;
+}
+
+export type NodeStatus =
+  | "idle"
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "unknown"
+  | "paused"
+  | "skipped";
+
+export interface NodeRunError {
+  code: string;
+  message: string;
+  issues?: string[];
+}
+
+export interface NodeRunState {
+  nodeId: string;
+  type: WorkflowNode["type"];
+  signature: string;
+  status: NodeStatus;
+  cached?: boolean;
+  output?: NodeOutput;
+  address?: string;
+  taskId?: string;
+  /** true 表示底层 async-exec 返回 unknown，可能已扣费，严禁自动重试 */
+  submissionUncertain?: boolean;
+  /** 图被修改但上一次提交结果仍不确定，提醒人工核对 */
+  invalidatedSubmission?: boolean;
+  routerTrace?: RouterTrace;
+  /** 本次成功运行的已校验原生输入（便于一键 pinNode 固化为确定性节点） */
+  compiledInput?: Record<string, unknown>;
+  llmUsage?: LlmUsage;
+  error?: NodeRunError;
+  startedAt?: number;
+  finishedAt?: number;
+  durationMs?: number;
+}
+
+export type WorkflowRunStatus =
+  | "idle"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "unknown"
+  | "paused";
+
+export interface WorkflowOutputValue {
+  name: string;
+  kind: OutputKind;
+  description?: string;
+  text?: string;
+  asset?: WorkflowAsset;
+  assets?: WorkflowAsset[];
+}
+
+export interface WorkflowRunSnapshot {
+  runId: string;
+  workflowId: string;
+  workflowVersion?: string;
+  graphHash: string;
+  status: WorkflowRunStatus;
+  resolvedSlots: Record<string, ResolvedSlotValue>;
+  nodes: Record<string, NodeRunState>;
+  outputs: Record<string, WorkflowOutputValue>;
+  createdAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+  error?: { code: string; message: string; nodeId?: string };
+}
+
+export interface PlanAttemptTrace {
+  attempt: number;
+  status: "ready" | "invalid_json" | "validation_failed";
+  issues?: string[];
+  durationMs: number;
+  usage?: LlmUsage;
+}
+
+export type WorkflowEvent =
+  | { type: "plan_start"; attempt: number; isRepair: boolean; isEdit: boolean }
+  | { type: "plan_attempt"; trace: PlanAttemptTrace }
+  | { type: "fill_slots_start" }
+  | { type: "fill_slots_done"; status: "ready" | "need_input" | "failed"; summary?: string }
+  | { type: "run_start"; runId: string; workflowId: string; order: string[] }
+  | { type: "slots_resolved"; slots: Record<string, ResolvedSlotValue> }
+  | { type: "node_cached"; nodeId: string; signature: string }
+  | { type: "node_start"; nodeId: string; nodeType: WorkflowNode["type"]; title?: string }
+  | { type: "router_event"; nodeId: string; event: RouterEvent }
+  | { type: "llm_node_done"; nodeId: string; usage?: LlmUsage; fields?: string[] }
+  | { type: "node_done"; nodeId: string; state: NodeRunState }
+  | { type: "node_failed"; nodeId: string; state: NodeRunState }
+  | { type: "node_unknown"; nodeId: string; state: NodeRunState }
+  | { type: "run_done"; snapshot: WorkflowRunSnapshot };
+
+export interface AssetPersistContext {
+  runId: string;
+  workflowId: string;
+  nodeId: string;
+  index: number;
+}
+
+export interface AssetStore {
+  persist(asset: WorkflowAsset, context: AssetPersistContext): Promise<WorkflowAsset>;
+}
+
+export type ArtifactExtractorFn = (
+  output: unknown,
+  fallbackKind: WorkflowMediaKind,
+) => WorkflowAsset[];
+
+export interface WorkflowRunStore {
+  saveRun(snapshot: WorkflowRunSnapshot): Promise<void> | void;
+  getRun(runId: string): Promise<WorkflowRunSnapshot | undefined> | WorkflowRunSnapshot | undefined;
+  listRuns(workflowId?: string): Promise<WorkflowRunSnapshot[]> | WorkflowRunSnapshot[];
+  deleteRun(runId: string): Promise<void> | void;
+}
+
+export interface WorkflowLibraryStore {
+  saveWorkflow(spec: WorkflowSpec): Promise<void> | void;
+  getWorkflow(workflowId: string): Promise<WorkflowSpec | undefined> | WorkflowSpec | undefined;
+  listWorkflows(): Promise<WorkflowSpec[]> | WorkflowSpec[];
+  deleteWorkflow(workflowId: string): Promise<void> | void;
+}
+
+export interface WorkflowEngineOptions {
+  /** 用于执行 generate 节点的单步 AI 路由器 */
+  router: AigcRouter;
+  /** 用于 llm 节点、动态规划和 AI 自动填槽的 LLM（支持任意 BaseLlmClient / LlmAdapter） */
+  llm: WorkflowLlmAdapter;
+  /** 可选运行快照存储（默认 MemoryRunStore） */
+  runStore?: WorkflowRunStore;
+  /** 可选资产转存器（默认直通） */
+  assetStore?: AssetStore;
+  /** 按 capabilityId 注册的自定义产物提取器 */
+  artifactExtractors?: Record<string, ArtifactExtractorFn>;
+  /** 默认节点并发上限（默认 4） */
+  maxConcurrency?: number;
+  /** 预置注册的固化工作流列表 */
+  workflows?: WorkflowSpec[];
+}

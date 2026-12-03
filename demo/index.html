@@ -1,0 +1,1554 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>aigc-workflow</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f5f1; --card: #fffffd; --ink: #181817; --ink-2: #66645d; --ink-3: #a29f96;
+    --line: rgba(24,24,20,.08); --line-2: rgba(24,24,20,.15); --tint: rgba(24,24,20,.045);
+    --ok: #2b7a57; --warn: #b0761a; --err: #c1403a; --run: #4b5fdc; --cache: #7c4fd0;
+    --code-bg: #faf9f5;
+    --j-key: #5a5851; --j-str: #2b7a57; --j-num: #b0761a; --j-bool: #8a4fc4; --j-ph: #4b5fdc;
+    --shadow: 0 1px 0 rgba(255,255,255,.9) inset, 0 1px 2px rgba(24,24,10,.04), 0 24px 60px -24px rgba(24,24,10,.16);
+    --shadow-sm: 0 1px 2px rgba(24,24,10,.06), 0 6px 18px -8px rgba(24,24,10,.14);
+    --blob-a: rgba(255,201,160,.55); --blob-b: rgba(170,190,255,.45);
+    --check-a: #fff; --check-b: #ecebe6;
+    --ease: cubic-bezier(.22,1,.36,1); --ease-io: cubic-bezier(.65,0,.35,1);
+    --serif: "Iowan Old Style","Palatino Linotype","Songti SC","Noto Serif CJK SC","Source Han Serif SC",Georgia,serif;
+    --sans: -apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;
+    --mono: "SF Mono","JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f0f0e; --card: #181816; --ink: #ecebe5; --ink-2: #a19e95; --ink-3: #6a6860;
+      --line: rgba(255,255,235,.07); --line-2: rgba(255,255,235,.15); --tint: rgba(255,255,235,.05);
+      --ok: #62c79c; --warn: #e2ac50; --err: #f07f73; --run: #94a2ff; --cache: #b79cf5;
+      --code-bg: #121211;
+      --j-key: #a8a59b; --j-str: #7fd3ac; --j-num: #e2ac50; --j-bool: #c39bf0; --j-ph: #94a2ff;
+      --shadow: 0 1px 0 rgba(255,255,255,.04) inset, 0 24px 60px -24px rgba(0,0,0,.7);
+      --shadow-sm: 0 1px 2px rgba(0,0,0,.4), 0 6px 18px -8px rgba(0,0,0,.6);
+      --blob-a: rgba(255,150,90,.13); --blob-b: rgba(110,130,255,.14);
+      --check-a: #1e1e1c; --check-b: #272725;
+    }
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; }
+  body { font-family: var(--sans); font-size: 14px; color: var(--ink); background: var(--bg); -webkit-font-smoothing: antialiased; display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; background: none; }
+  button:disabled { opacity: .45; cursor: default; }
+  .hidden { display: none !important; }
+  ::selection { background: color-mix(in srgb, var(--run) 25%, transparent); }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-thumb { background: var(--line-2); border-radius: 8px; border: 2px solid transparent; background-clip: content-box; }
+  svg { display: block; flex: none; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes pop { from { opacity: 0; transform: scale(.88); } }
+  @keyframes breathe { 50% { transform: scale(.78); } }
+  @keyframes ring { 0% { opacity: .6; transform: scale(.6); } 100% { opacity: 0; transform: scale(1.7); } }
+  @keyframes draw { to { stroke-dashoffset: 0; } }
+  @keyframes nodePop { 0% { transform: scale(.6); } 60% { transform: scale(1.18); } }
+  @keyframes shake { 15% { transform: translateX(-5px); } 35% { transform: translateX(4px); } 55% { transform: translateX(-3px); } 75% { transform: translateX(2px); } }
+  @keyframes fadeUp { from { opacity: 0; transform: translateY(10px); filter: blur(3px); } }
+
+  /* ambient */
+  .aurora { position: fixed; inset: 0; pointer-events: none; overflow: hidden; z-index: 0; transition: opacity 1.2s var(--ease); }
+  .aurora i { position: absolute; border-radius: 50%; filter: blur(90px); will-change: transform; }
+  .aurora i:nth-child(1) { width: 46vw; height: 46vw; left: 8vw; top: -14vw; background: var(--blob-a); animation: drift1 26s ease-in-out infinite alternate; }
+  .aurora i:nth-child(2) { width: 40vw; height: 40vw; right: 2vw; bottom: -16vw; background: var(--blob-b); animation: drift2 32s ease-in-out infinite alternate; }
+  @keyframes drift1 { to { transform: translate(12vw,10vh) scale(1.15); } }
+  @keyframes drift2 { to { transform: translate(-14vw,-8vh) scale(1.1); } }
+  body.split .aurora { opacity: .35; }
+
+  /* header */
+  header { position: relative; z-index: 5; height: 60px; flex: none; display: flex; align-items: center; justify-content: space-between; padding: 0 clamp(18px,3vw,32px); }
+  .brand { display: flex; align-items: center; gap: 10px; cursor: pointer; user-select: none; }
+  .brand-mark { width: 18px; height: 18px; border-radius: 6px; background: conic-gradient(from 210deg, var(--ink), var(--ink-3), var(--ink)); position: relative; transition: transform .8s var(--ease); }
+  .brand-mark::after { content: ""; position: absolute; inset: 5px; border-radius: 50%; background: var(--bg); }
+  .brand:hover .brand-mark { transform: rotate(120deg); }
+  .brand-name { font-weight: 600; letter-spacing: -.01em; }
+  .cap-pill { font: 11px var(--mono); color: var(--ink-3); padding: 2px 8px; border-radius: 99px; border: 1px solid var(--line); }
+  .header-right { display: flex; align-items: center; gap: 14px; }
+  .ghost-btn { font-size: 13px; color: var(--ink-2); padding: 6px 12px; border-radius: 99px; opacity: 0; pointer-events: none; transform: translateX(6px); transition: all .5s var(--ease); }
+  body.split .ghost-btn { opacity: 1; pointer-events: auto; transform: none; }
+  .ghost-btn:hover { background: var(--tint); color: var(--ink); }
+  .live-dot { display: inline-flex; align-items: center; gap: 7px; font: 11px var(--mono); color: var(--ink-3); }
+  .live-dot i { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); animation: ping 2.6s infinite; }
+  .live-dot.warn i { background: var(--warn); }
+  @keyframes ping { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 50%, transparent); } 70%,100% { box-shadow: 0 0 0 7px transparent; } }
+  .sel { appearance: none; -webkit-appearance: none; font-size: 12.5px; color: var(--ink-2); padding: 6px 26px 6px 12px; border-radius: 99px; border: 1px solid var(--line); background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%239b988f' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 10px center; cursor: pointer; transition: border-color .3s; max-width: 220px; }
+  .sel:hover { border-color: var(--line-2); }
+  :focus-visible { outline: 2px solid color-mix(in srgb, var(--run) 50%, transparent); outline-offset: 2px; }
+
+  /* layout */
+  .stage { position: relative; z-index: 2; flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 0fr; transition: grid-template-columns 1s var(--ease); }
+  body.split .stage { grid-template-columns: .82fr 1.3fr; }
+  .composer-col { min-width: 0; overflow-y: auto; overflow-x: hidden; display: flex; padding: 0 clamp(18px,4vw,56px) 28px; scrollbar-width: thin; }
+  .composer-inner { width: 100%; max-width: 680px; margin: auto; padding-bottom: 8px; }
+  body.split .composer-inner { max-width: 540px; margin: 0 auto; padding-top: 4px; }
+
+  .hero-head { overflow: hidden; max-height: 160px; text-align: center; transition: max-height .9s var(--ease), opacity .6s var(--ease), margin .9s var(--ease), transform .9s var(--ease); margin-bottom: 34px; }
+  body.split .hero-head { max-height: 0; opacity: 0; margin-bottom: 0; transform: translateY(-12px); }
+  .hero-title { font-family: var(--serif); font-weight: 400; font-size: clamp(32px,5vw,52px); letter-spacing: -.025em; line-height: 1.12; padding: 4px 0 8px; }
+  .hero-title em { font-style: italic; color: var(--ink-2); }
+  .hero-title .w { display: inline-block; opacity: 0; filter: blur(10px); transform: translateY(14px); animation: wordIn 1.1s var(--ease) forwards; animation-delay: calc(var(--i) * 90ms + 150ms); }
+  @keyframes wordIn { to { opacity: 1; filter: none; transform: none; } }
+
+  .mode-bar { display: flex; justify-content: center; margin-bottom: 16px; }
+  body.split .mode-bar { justify-content: flex-start; }
+  .segmented { position: relative; display: grid; grid-template-columns: 1fr 1fr; padding: 3px; border-radius: 99px; background: var(--tint); }
+  .seg-thumb { position: absolute; top: 3px; bottom: 3px; left: 3px; width: calc(50% - 3px); border-radius: 99px; background: var(--card); box-shadow: var(--shadow-sm); transition: transform .55s var(--ease); }
+  .segmented[data-mode="lib"] .seg-thumb { transform: translateX(100%); }
+  .seg-btn { position: relative; z-index: 1; padding: 6px 18px; font-size: 13px; color: var(--ink-3); border-radius: 99px; transition: color .3s; white-space: nowrap; }
+  .seg-btn.active { color: var(--ink); }
+
+  /* composer */
+  .composer-card { position: relative; background: var(--card); border: 1px solid var(--line); border-radius: 26px; padding: 18px 18px 14px; box-shadow: var(--shadow); transition: border-color .4s, box-shadow .6s var(--ease), transform .6s var(--ease); }
+  .composer-card:focus-within { border-color: var(--line-2); box-shadow: var(--shadow), 0 0 0 4px var(--tint); }
+  .composer-card.dragover { border-color: var(--run); box-shadow: 0 0 0 4px color-mix(in srgb, var(--run) 14%, transparent); }
+  .main-input { width: 100%; resize: none; border: 0; outline: 0; background: transparent; font-size: 16px; line-height: 1.6; letter-spacing: -.005em; min-height: 76px; max-height: 240px; padding: 2px 2px 0; display: block; }
+  body.split .main-input { min-height: 52px; font-size: 15px; }
+  .main-input::placeholder { color: var(--ink-3); }
+  .asset-strip { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .asset-strip:empty { display: none; }
+  .asset-chip { display: inline-flex; align-items: center; gap: 8px; padding: 3px 6px 3px 3px; border-radius: 12px; border: 1px solid var(--line); font: 11.5px var(--mono); color: var(--ink-2); animation: pop .5s var(--ease); max-width: 160px; }
+  .asset-chip img { width: 30px; height: 30px; border-radius: 9px; object-fit: cover; }
+  .asset-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .asset-chip button { width: 18px; height: 18px; border-radius: 50%; color: var(--ink-3); display: grid; place-items: center; }
+  .asset-chip button:hover { background: var(--tint); color: var(--err); }
+  .composer-footer { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; gap: 8px; }
+  .icon-btn { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; color: var(--ink-3); transition: all .3s var(--ease); }
+  .icon-btn:hover { background: var(--tint); color: var(--ink); }
+  .footer-actions { display: flex; align-items: center; gap: 6px; }
+  .btn-soft { font-size: 13px; color: var(--ink-2); padding: 8px 14px; border-radius: 99px; transition: all .3s; }
+  .btn-soft:hover:not(:disabled) { background: var(--tint); color: var(--ink); }
+  .btn-run { display: inline-flex; align-items: center; gap: 8px; padding: 9px 18px 9px 20px; border-radius: 99px; background: var(--ink); color: var(--bg); font-weight: 500; font-size: 13.5px; white-space: nowrap; transition: transform .4s var(--ease), opacity .3s; box-shadow: 0 6px 18px -6px color-mix(in srgb, var(--ink) 55%, transparent); }
+  .btn-run svg { transition: transform .4s var(--ease); }
+  .btn-run:hover:not(:disabled) { transform: translateY(-1px); }
+  .btn-run:hover:not(:disabled) svg { transform: translateX(3px); }
+  .btn-run:active:not(:disabled) { transform: scale(.97); }
+  .btn-run.stop { background: var(--tint); color: var(--ink); box-shadow: none; border: 1px solid var(--line-2); }
+  .btn-run .spin { display: none; width: 13px; height: 13px; border-radius: 50%; border: 1.8px solid color-mix(in srgb, var(--bg) 35%, transparent); border-top-color: var(--bg); animation: spin .8s linear infinite; }
+  .btn-run.loading .spin { display: block; }
+  .quick { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 18px; }
+  body.split .quick { justify-content: flex-start; margin-top: 12px; }
+  .chip { font-size: 12.5px; color: var(--ink-3); padding: 5px 12px; border-radius: 99px; border: 1px solid transparent; transition: all .35s var(--ease); text-align: left; }
+  .chip:hover { color: var(--ink); border-color: var(--line); background: var(--card); transform: translateY(-1px); }
+  .ai-note { margin-top: 10px; font-size: 12.5px; color: var(--ink-2); padding: 0 6px; animation: fadeUp .6s var(--ease); }
+  .ai-note:empty { display: none; }
+
+  /* thread */
+  .turns { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+  .turns:empty { display: none; }
+  .turn { font-size: 13px; line-height: 1.55; color: var(--ink-2); padding: 8px 14px; border-radius: 16px; animation: fadeUp .6s var(--ease); max-width: 92%; }
+  .turn.u { align-self: flex-end; background: var(--tint); color: var(--ink); border-bottom-right-radius: 5px; }
+  .turn.a { align-self: flex-start; padding-left: 4px; }
+  .turn.a b { font-weight: 500; color: var(--ink); }
+
+  /* library */
+  .lib-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .lib-item { text-align: left; padding: 16px 18px; border-radius: 20px; background: var(--card); border: 1px solid var(--line); box-shadow: var(--shadow-sm); transition: all .45s var(--ease); display: flex; flex-direction: column; gap: 8px; min-height: 128px; animation: fadeUp .7s var(--ease) backwards; }
+  .lib-item:hover { transform: translateY(-2px); border-color: var(--line-2); }
+  .lib-item.active { border-color: var(--ink); }
+  .lib-item b { font-weight: 500; font-size: 14.5px; letter-spacing: -.01em; }
+  .lib-item p { font-size: 12.5px; line-height: 1.55; color: var(--ink-3); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .lib-item .meta { margin-top: auto; display: flex; gap: 6px; flex-wrap: wrap; font: 10.5px var(--mono); color: var(--ink-3); }
+  .lib-item .new { color: var(--cache); }
+  body.split .lib-grid { display: flex; overflow-x: auto; gap: 8px; padding-bottom: 6px; margin-bottom: 12px; scrollbar-width: none; }
+  body.split .lib-item { min-height: 0; padding: 8px 14px; border-radius: 99px; flex: none; box-shadow: none; flex-direction: row; align-items: center; gap: 8px; animation: none; }
+  body.split .lib-item p, body.split .lib-item .meta { display: none; }
+  body.split .lib-item b { font-size: 13px; white-space: nowrap; }
+  .lib-empty { text-align: center; color: var(--ink-3); font-size: 13px; padding: 30px 0; grid-column: 1 / -1; }
+
+  /* slots form */
+  .form-card { margin-top: 14px; background: var(--card); border: 1px solid var(--line); border-radius: 24px; padding: 6px 20px 16px; box-shadow: var(--shadow-sm); animation: fadeUp .8s var(--ease); }
+  .form-title { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 14px 0 4px; }
+  .form-title b { font-family: var(--serif); font-weight: 400; font-size: 18px; letter-spacing: -.015em; }
+  .form-title span { font: 11px var(--mono); color: var(--ink-3); flex: none; }
+  .field { padding: 12px 0; border-bottom: 1px solid var(--line); border-radius: 8px; }
+  .field.flash { animation: flash 1.4s var(--ease); }
+  @keyframes flash { 0% { background: color-mix(in srgb, var(--run) 12%, transparent); } }
+  .f-label { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--ink-2); margin-bottom: 8px; flex-wrap: wrap; }
+  .f-label b { font-weight: 500; color: var(--ink); }
+  .f-label .req { width: 5px; height: 5px; border-radius: 50%; background: var(--run); }
+  .f-label .nm { font: 10.5px var(--mono); color: var(--ink-3); }
+  .f-hint { font-size: 12px; color: var(--ink-3); margin: -3px 0 8px; line-height: 1.5; }
+  .f-text { width: 100%; resize: none; border: 1px solid var(--line); border-radius: 14px; background: transparent; padding: 9px 12px; font-size: 14px; line-height: 1.55; outline: 0; min-height: 42px; transition: border-color .3s; }
+  .f-text:focus { border-color: var(--line-2); }
+  .opts { display: flex; flex-wrap: wrap; gap: 6px; }
+  .opt { font-size: 12.5px; padding: 6px 13px; border-radius: 99px; border: 1px solid var(--line); color: var(--ink-2); transition: all .35s var(--ease); text-align: left; }
+  .opt:hover { border-color: var(--line-2); color: var(--ink); }
+  .opt.on { background: var(--ink); border-color: var(--ink); color: var(--bg); }
+  .f-custom { margin-top: 8px; }
+  .presets { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 8px; }
+  .pcard { position: relative; text-align: center; padding: 8px 6px 9px; border-radius: 16px; border: 1px solid var(--line); transition: all .4s var(--ease); }
+  .pcard img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 11px; display: block; }
+  .pcard span { display: block; margin-top: 6px; font-size: 12px; color: var(--ink-2); line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pcard:hover { border-color: var(--line-2); transform: translateY(-1px); }
+  .pcard.on { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); }
+  .pcard.on::after { content: ""; position: absolute; top: 12px; right: 12px; width: 16px; height: 16px; border-radius: 50%; background: var(--ink) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 12.5l4 4L18 8'/%3E%3C/svg%3E") center/10px no-repeat; animation: pop .4s var(--ease); pointer-events: none; }
+  .lock-tag { display: inline-flex; align-items: center; gap: 5px; font: 10.5px var(--mono); color: var(--warn); padding: 2px 8px; border-radius: 99px; background: color-mix(in srgb, var(--warn) 11%, transparent); }
+  .up-tile { display: grid; place-items: center; align-content: center; gap: 4px; width: 100%; min-height: 108px; border-radius: 16px; border: 1.5px dashed var(--line-2); color: var(--ink-3); font-size: 12px; transition: all .35s var(--ease); text-align: center; padding: 8px; }
+  .up-tile:hover, .field.dragover .up-tile { border-color: var(--run); color: var(--run); background: color-mix(in srgb, var(--run) 5%, transparent); }
+  .up-tile.row { min-height: 0; grid-auto-flow: column; justify-content: center; padding: 12px; }
+  .pcard.up { padding: 0; border: 0; }
+  .pcard.up:hover { transform: none; }
+  .pcard.up .up-tile { height: 100%; }
+  .pcard .rm { position: absolute; top: 4px; right: 4px; width: 18px; height: 18px; border-radius: 50%; background: var(--card); color: var(--ink-3); display: grid; place-items: center; box-shadow: var(--shadow-sm); opacity: 0; transition: opacity .3s; z-index: 2; }
+  .pcard:hover .rm { opacity: 1; }
+  .form-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 14px; flex-wrap: wrap; }
+  .toggle { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--ink-3); padding: 5px 11px 5px 7px; border-radius: 99px; border: 1px solid var(--line); transition: all .35s var(--ease); }
+  .toggle i { width: 24px; height: 14px; border-radius: 99px; background: var(--line-2); position: relative; transition: background .35s; }
+  .toggle i::after { content: ""; position: absolute; left: 2px; top: 2px; width: 10px; height: 10px; border-radius: 50%; background: var(--card); transition: transform .4s var(--ease); }
+  .toggle.on { color: var(--cache); border-color: color-mix(in srgb, var(--cache) 40%, transparent); }
+  .toggle.on i { background: var(--cache); }
+  .toggle.on i::after { transform: translateX(10px); }
+  .toggle:disabled { visibility: hidden; }
+
+  /* need card */
+  .need { margin-top: 14px; border-radius: 24px; padding: 18px 20px 16px; background: var(--card); border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line)); box-shadow: var(--shadow-sm); animation: fadeUp .7s var(--ease); }
+  .need h4 { font-family: var(--serif); font-weight: 400; font-size: 18px; letter-spacing: -.01em; margin-bottom: 4px; display: flex; align-items: center; gap: 8px; }
+  .need h4 svg { color: var(--warn); }
+  .need .sum { font-size: 12.5px; color: var(--ink-3); margin-bottom: 4px; line-height: 1.55; }
+  .need .q { padding: 12px 0 2px; }
+  .need .q p { font-size: 13.5px; margin-bottom: 8px; }
+  .need .q p em { font: normal 10.5px var(--mono); color: var(--ink-3); margin-left: 8px; }
+  .need-foot { display: flex; justify-content: flex-end; gap: 6px; margin-top: 14px; }
+
+  /* theater */
+  .theater-col { min-width: 0; overflow: hidden; padding: 0; opacity: 0; transition: padding .9s var(--ease), opacity .7s var(--ease) .15s; }
+  body.split .theater-col { padding: 0 clamp(14px,2vw,28px) 24px 0; opacity: 1; }
+  .theater-card { position: relative; height: 100%; min-width: 440px; display: flex; flex-direction: column; background: var(--card); border: 1px solid var(--line); border-radius: 26px; box-shadow: var(--shadow); overflow: hidden; transform: translateX(48px) scale(.985); transition: transform 1s var(--ease); }
+  body.split .theater-card { transform: none; }
+  .theater-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px 14px 22px; border-bottom: 1px solid var(--line); position: relative; }
+  .theater-head::after { content: ""; position: absolute; left: 0; bottom: -1px; height: 1px; width: 100%; background: linear-gradient(90deg, transparent, var(--run), transparent); background-size: 40% 100%; background-repeat: no-repeat; opacity: 0; animation: sweep 1.8s var(--ease-io) infinite; transition: opacity .5s; }
+  body.busy .theater-head::after { opacity: 1; }
+  @keyframes sweep { from { background-position: -50% 0; } to { background-position: 150% 0; } }
+  .theater-status { display: flex; align-items: center; gap: 11px; min-width: 0; font-weight: 500; }
+  #liveTitle { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; animation: titleIn .6s var(--ease); }
+  @keyframes titleIn { from { opacity: 0; transform: translateY(6px); filter: blur(3px); } }
+  .theater-meta { display: flex; align-items: center; gap: 6px; flex: none; }
+  #liveTimer { font: 12px var(--mono); color: var(--ink-3); font-variant-numeric: tabular-nums; margin-right: 6px; }
+  .tiny-btn { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 5px 11px; border-radius: 99px; border: 1px solid var(--line-2); color: var(--ink-2); transition: all .3s var(--ease); white-space: nowrap; }
+  .tiny-btn:hover:not(:disabled) { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+  .tiny-btn.cache { color: var(--cache); border-color: color-mix(in srgb, var(--cache) 40%, transparent); }
+  .tiny-btn.cache:hover:not(:disabled) { background: var(--cache); border-color: var(--cache); color: #fff; }
+  .tiny-btn.danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 40%, transparent); }
+  .tiny-btn.danger:hover:not(:disabled) { background: var(--err); border-color: var(--err); color: #fff; }
+  .orb { position: relative; width: 12px; height: 12px; border-radius: 50%; flex: none; background: var(--ink-3); transition: background .5s; }
+  .orb::after { content: ""; position: absolute; inset: -5px; border-radius: 50%; border: 1px solid currentColor; opacity: 0; }
+  .orb.running { background: var(--run); color: var(--run); animation: breathe 1.8s ease-in-out infinite; }
+  .orb.running::after { animation: ring 1.8s var(--ease) infinite; }
+  .orb.ok { background: var(--ok); color: var(--ok); }
+  .orb.warn { background: var(--warn); color: var(--warn); }
+  .orb.err { background: var(--err); color: var(--err); }
+  .orb.ok::after, .orb.warn::after, .orb.err::after { animation: ring 1.2s var(--ease) 1; }
+
+  .theater-body { flex: 1; min-height: 0; overflow-y: auto; padding: 0 26px 30px 24px; scrollbar-width: thin; }
+  .theater-foot { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 18px 11px 22px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+  .foot-info { font: 11.5px var(--mono); color: var(--ink-3); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .foot-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+  /* DAG */
+  .dag-wrap { position: sticky; top: 0; z-index: 4; margin: 0 -26px 0 -24px; padding: 18px 26px 6px 24px; background: color-mix(in srgb, var(--card) 88%, transparent); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
+  .dag-wrap::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 1px; background: var(--line); }
+  .dag-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 14px; }
+  .dag-top b { font-family: var(--serif); font-weight: 400; font-size: 19px; letter-spacing: -.015em; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dag-top span { font: 11px var(--mono); color: var(--ink-3); flex: none; }
+  .dag { position: relative; overflow-x: auto; overflow-y: hidden; padding: 8px 2px 12px; scrollbar-width: thin; }
+  .dag-in { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 26px; min-width: min-content; }
+  .dag-edges { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+  .dag-edges path { fill: none; stroke: var(--line-2); stroke-width: 1.4; transition: stroke .5s; }
+  .dag-edges path.done { stroke: color-mix(in srgb, var(--ok) 60%, var(--line-2)); }
+  .dag-edges path.cached { stroke: color-mix(in srgb, var(--cache) 60%, var(--line-2)); }
+  .dag-edges path.flow { stroke: var(--run); stroke-dasharray: 4 5; animation: dash .8s linear infinite; }
+  @keyframes dash { to { stroke-dashoffset: -9; } }
+  .dag-col { display: flex; flex-direction: column; gap: 12px; align-items: stretch; justify-content: center; position: relative; z-index: 1; }
+  .dn { position: relative; display: flex; align-items: center; gap: 8px; width: 132px; padding: 9px 11px; border-radius: 14px; border: 1px solid var(--line-2); background: var(--card); cursor: pointer; transition: all .5s var(--ease); text-align: left; }
+  .dn:hover { transform: translateY(-1px); box-shadow: var(--shadow-sm); }
+  .dn .od { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-3); flex: none; transition: background .4s; }
+  .dn .dt { font-size: 12px; line-height: 1.25; flex: 1; min-width: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .dn .dk { position: absolute; top: -7px; left: 10px; font: 9.5px var(--mono); padding: 0 6px; background: var(--card); color: var(--ink-3); border-radius: 99px; letter-spacing: .02em; }
+  .dn .dg { display: flex; gap: 3px; flex: none; }
+  .dn .dg span { display: none; }
+  .dn.cached .dg .c { display: block; color: var(--cache); }
+  .dn.pinned .dg .p { display: block; color: var(--warn); }
+  .dn.s-running { border-color: var(--run); box-shadow: 0 0 0 3px color-mix(in srgb, var(--run) 12%, transparent); }
+  .dn.s-running .od { background: var(--run); animation: breathe 1.4s ease-in-out infinite; }
+  .dn.s-ok .od { background: var(--ok); }
+  .dn.s-cache { border-color: color-mix(in srgb, var(--cache) 50%, var(--line-2)); }
+  .dn.s-cache .od { background: var(--cache); }
+  .dn.s-err { border-color: var(--err); }
+  .dn.s-err .od { background: var(--err); }
+  .dn.s-warn { border-color: var(--warn); }
+  .dn.s-warn .od { background: var(--warn); }
+  .dn.s-skip { opacity: .55; }
+  .dn.term { width: 14px; height: 14px; padding: 0; border-radius: 50%; justify-content: center; cursor: default; }
+  .dn.term:hover { transform: none; box-shadow: none; }
+  .dn.term .od { width: 6px; height: 6px; }
+  .dn.term.s-ok, .dn.term.s-cache { border-color: var(--ok); }
+
+  /* flow (Manus steps) */
+  .flow { padding-top: 22px; }
+  .step { position: relative; display: grid; grid-template-columns: 22px 1fr; column-gap: 14px; padding-bottom: 20px; animation: fadeUp .7s var(--ease) backwards; }
+  .step::before { content: ""; position: absolute; left: 10.5px; top: 24px; bottom: 2px; width: 1px; background: var(--line-2); }
+  .step:last-child { padding-bottom: 4px; }
+  .step:last-child::before { display: none; }
+  .rail { display: flex; justify-content: center; padding-top: 1px; }
+  .node { position: relative; display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--card); border: 1.5px solid var(--line-2); color: var(--ink-3); transition: all .5s var(--ease); }
+  .node svg { width: 11px; height: 11px; overflow: visible; }
+  .node .g { opacity: 0; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 30; stroke-dashoffset: 30; }
+  .step.running .node { border-color: transparent; background: none; }
+  .step.running .node::before { content: ""; position: absolute; inset: -1.5px; border-radius: 50%; border: 2px solid color-mix(in srgb, var(--run) 18%, transparent); border-top-color: var(--run); animation: spin .85s linear infinite; }
+  .step.running .node::after { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--run); animation: breathe 1.4s ease-in-out infinite; }
+  .step.ok .node { background: var(--ok); border-color: var(--ok); color: #fff; }
+  .step.ok .g-ok, .step.warn .g-warn, .step.err .g-err, .step.cache .g-cache, .step.skip .g-skip { opacity: 1; animation: draw .55s var(--ease) .1s forwards; }
+  .step.warn .node { background: var(--warn); border-color: var(--warn); color: #fff; }
+  .step.err .node { background: var(--err); border-color: var(--err); color: #fff; }
+  .step.cache .node { background: var(--cache); border-color: var(--cache); color: #fff; }
+  .step.skip .node { background: var(--tint); }
+  .step.ok .node, .step.err .node, .step.warn .node, .step.cache .node { animation: nodePop .6s var(--ease); }
+  .step-main { min-width: 0; }
+  .step-head { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; min-height: 22px; flex-wrap: wrap; row-gap: 3px; }
+  .st-title { font-weight: 500; letter-spacing: -.005em; }
+  .tag { font: 10.5px var(--mono); color: var(--ink-3); border: 1px solid var(--line); padding: 1px 7px; border-radius: 99px; }
+  .st-badges { display: inline-flex; gap: 6px; }
+  .badge { display: inline-flex; align-items: center; gap: 4px; font: 10.5px var(--mono); padding: 2px 8px; border-radius: 99px; animation: pop .5s var(--ease); }
+  .badge svg { width: 10px; height: 10px; }
+  .badge.cache { color: var(--cache); background: color-mix(in srgb, var(--cache) 12%, transparent); }
+  .badge.pin { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
+  .badge.danger { color: var(--err); background: color-mix(in srgb, var(--err) 12%, transparent); }
+  .st-dur { margin-left: auto; font: 11.5px var(--mono); color: var(--ink-3); font-variant-numeric: tabular-nums; }
+  .chev { color: var(--ink-3); transition: transform .45s var(--ease); }
+  .step.open > .step-main > .step-head .chev { transform: rotate(90deg); }
+  .step-sub { font-size: 12.5px; color: var(--ink-3); margin-top: 1px; line-height: 1.5; word-break: break-word; }
+  .step.err > .step-main > .step-sub { color: var(--err); }
+  .step-body { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .55s var(--ease); }
+  .step.open > .step-main > .step-body { grid-template-rows: 1fr; }
+  .step-body > .inner { overflow: hidden; min-height: 0; }
+  .pad { padding: 12px 0 4px; display: flex; flex-direction: column; gap: 14px; }
+  .par { position: relative; border: 1px dashed var(--line-2); border-radius: 18px; padding: 18px 14px 0 14px; margin: 4px 0 20px -4px; }
+  .par > .par-l { position: absolute; top: -8px; left: 16px; padding: 0 8px; background: var(--card); font: 10.5px var(--mono); color: var(--ink-3); }
+  .par .step:last-child { padding-bottom: 18px; }
+
+  .sec-l { font: 10.5px var(--mono); color: var(--ink-3); letter-spacing: .06em; text-transform: uppercase; margin-bottom: 6px; }
+  .kv { display: grid; grid-template-columns: 110px 1fr; gap: 4px 12px; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 13px; line-height: 1.6; }
+  .kv:last-child { border-bottom: 0; }
+  .kv .k { font: 11.5px var(--mono); color: var(--ink-3); padding-top: 2px; word-break: break-all; }
+  .kv .v { word-break: break-word; min-width: 0; }
+  .kv .v img { height: 34px; border-radius: 8px; margin-right: 6px; vertical-align: middle; cursor: zoom-in; }
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+  .mchip { font: 11px var(--mono); padding: 2px 8px; border-radius: 99px; background: var(--tint); color: var(--ink-2); }
+  .mchip.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 11%, transparent); }
+  .mchip.warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 11%, transparent); }
+
+  /* router trace rows */
+  .trace { position: relative; padding-left: 4px; }
+  .tr { position: relative; display: grid; grid-template-columns: 14px 1fr; column-gap: 12px; padding-bottom: 12px; animation: fadeUp .5s var(--ease) backwards; }
+  .tr::before { content: ""; position: absolute; left: 6.5px; top: 14px; bottom: -2px; width: 1px; background: var(--line); }
+  .tr:last-child::before { display: none; }
+  .tr .td { width: 7px; height: 7px; border-radius: 50%; background: var(--ink-3); margin: 6px 0 0 3px; transition: background .4s; }
+  .tr.s-run .td { background: var(--run); animation: breathe 1.4s ease-in-out infinite; }
+  .tr.s-ok .td { background: var(--ok); }
+  .tr.s-warn .td { background: var(--warn); }
+  .tr.s-err .td { background: var(--err); }
+  .tr .tl { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+  .tr .tl b { font: 600 11px var(--mono); letter-spacing: .04em; text-transform: uppercase; color: var(--ink-2); }
+  .tr .tl em { font: normal 11px var(--mono); color: var(--ink-3); margin-left: auto; }
+  .tr .tx { font-size: 12.5px; color: var(--ink-3); line-height: 1.6; margin-top: 3px; word-break: break-word; }
+  .tr .tx b { color: var(--ink); font-weight: 500; }
+  .tr .tx ul { margin: 4px 0 0 16px; padding: 0; }
+  .tr .tx li { margin: 2px 0; color: var(--warn); }
+  .tr .tx .chips { margin-top: 6px; }
+  details { margin-top: 2px; }
+  details > summary { cursor: pointer; font: 11px var(--mono); color: var(--ink-3); list-style: none; display: inline-flex; align-items: center; gap: 5px; user-select: none; }
+  details > summary::-webkit-details-marker { display: none; }
+  details > summary::before { content: "›"; display: inline-block; transition: transform .3s var(--ease); }
+  details[open] > summary::before { transform: rotate(90deg); }
+  details > summary:hover { color: var(--ink); }
+  pre.code { margin: 8px 0 0; padding: 12px 14px; border-radius: 14px; background: var(--code-bg); border: 1px solid var(--line); font: 11.5px/1.65 var(--mono); overflow: auto; max-height: 280px; white-space: pre-wrap; word-break: break-word; color: var(--ink-2); }
+  .j-k { color: var(--j-key); } .j-s { color: var(--j-str); } .j-n { color: var(--j-num); } .j-b { color: var(--j-bool); } .j-p { color: var(--j-ph); background: color-mix(in srgb, var(--j-ph) 9%, transparent); border-radius: 4px; }
+
+  .callout { padding: 12px 14px; border-radius: 14px; font-size: 13px; line-height: 1.6; display: flex; gap: 10px; align-items: flex-start; }
+  .callout svg { margin-top: 3px; }
+  .callout.danger { background: color-mix(in srgb, var(--err) 9%, transparent); color: var(--err); }
+  .callout.warn { background: color-mix(in srgb, var(--warn) 10%, transparent); color: var(--warn); }
+  .callout .cb { flex: 1; min-width: 0; color: var(--ink); }
+  .callout code { font: 11.5px var(--mono); padding: 1px 6px; border-radius: 6px; background: var(--tint); user-select: all; }
+  .callout .tiny-btn { margin-top: 8px; }
+  .banner:not(:empty) { margin: 0 0 18px; }
+
+  .shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+  .shot { position: relative; border-radius: 14px; overflow: hidden; border: 1px solid var(--line); line-height: 0; cursor: zoom-in; }
+  .shot img, .shot video { width: 100%; height: auto; display: block; }
+  .checker { background: conic-gradient(var(--check-b) 25%, var(--check-a) 0 50%, var(--check-b) 0 75%, var(--check-a) 0) 0 0 / 16px 16px; }
+  .dev { animation: develop 1.5s var(--ease) both; }
+  @keyframes develop { 0% { opacity: 0; clip-path: inset(0 0 100% 0); filter: blur(18px) grayscale(1) brightness(1.3); transform: scale(1.03); } 55% { opacity: 1; filter: blur(5px) grayscale(.5); } 100% { opacity: 1; clip-path: inset(0); filter: none; transform: none; } }
+  .shot.dev-wrap::after { content: ""; position: absolute; left: 0; right: 0; height: 28%; top: -30%; background: linear-gradient(180deg, transparent, color-mix(in srgb, var(--run) 18%, transparent), transparent); animation: scan 1.4s var(--ease-io) 1 forwards; pointer-events: none; }
+  @keyframes scan { to { top: 110%; } }
+  .acts { display: flex; gap: 6px; flex-wrap: wrap; }
+
+  /* outputs */
+  .outs { margin-top: 26px; padding-top: 22px; border-top: 1px solid var(--line); animation: fadeUp .9s var(--ease) backwards; }
+  .outs-h { display: flex; align-items: baseline; gap: 10px; margin-bottom: 14px; }
+  .outs-h b { font-family: var(--serif); font-weight: 400; font-size: 21px; letter-spacing: -.02em; }
+  .outs-h span { font: 11px var(--mono); color: var(--ink-3); }
+  .out-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .out { position: relative; border-radius: 18px; overflow: hidden; border: 1px solid var(--line); background: var(--card); animation: fadeUp .8s var(--ease) backwards; margin: 0; }
+  .out.hero { grid-column: 1 / -1; }
+  .out .shot { border: 0; border-radius: 0; }
+  .out figcaption { display: flex; justify-content: space-between; gap: 10px; padding: 9px 14px; font-size: 12px; color: var(--ink-2); border-top: 1px solid var(--line); }
+  .out figcaption i { font: normal 10.5px var(--mono); color: var(--ink-3); }
+  .out.txt { padding: 14px 16px; font-size: 13.5px; line-height: 1.7; grid-column: 1 / -1; }
+  .rgba-tag { position: absolute; z-index: 2; left: 10px; top: 10px; font: 10px var(--mono); padding: 2px 8px; border-radius: 99px; background: color-mix(in srgb, var(--ink) 78%, transparent); color: var(--bg); }
+
+  /* drawer */
+  .drawer { position: absolute; inset: 0; z-index: 20; pointer-events: none; }
+  .drawer .scrim { position: absolute; inset: 0; background: color-mix(in srgb, var(--bg) 55%, transparent); opacity: 0; transition: opacity .5s var(--ease); backdrop-filter: blur(3px); }
+  .drawer .panel { position: absolute; top: 0; right: 0; bottom: 0; width: min(620px, 100%); background: var(--card); border-left: 1px solid var(--line-2); display: flex; flex-direction: column; transform: translateX(104%); transition: transform .65s var(--ease); box-shadow: -30px 0 60px -30px rgba(0,0,0,.25); }
+  .drawer.open { pointer-events: auto; }
+  .drawer.open .scrim { opacity: 1; }
+  .drawer.open .panel { transform: none; }
+  .dr-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 14px 12px 18px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  .dr-tabs { display: flex; gap: 2px; padding: 3px; border-radius: 99px; background: var(--tint); }
+  .dr-tabs button { font-size: 12.5px; padding: 5px 14px; border-radius: 99px; color: var(--ink-3); transition: all .35s var(--ease); white-space: nowrap; }
+  .dr-tabs button.on { background: var(--card); color: var(--ink); box-shadow: var(--shadow-sm); }
+  .dr-acts { display: flex; gap: 6px; align-items: center; }
+  .dr-body { flex: 1; min-height: 0; overflow: auto; padding: 14px 18px 24px; }
+  .dr-cap { font-size: 12.5px; color: var(--ink-3); margin-bottom: 10px; }
+  .dr-body pre.code { max-height: none; margin: 0; font-size: 12px; }
+
+  /* lightbox */
+  .lb { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; background: color-mix(in srgb, var(--bg) 82%, transparent); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); opacity: 0; pointer-events: none; transition: opacity .45s var(--ease); }
+  .lb.open { opacity: 1; pointer-events: auto; }
+  .lb-stage { max-width: 92vw; max-height: 86vh; border-radius: 18px; overflow: hidden; box-shadow: 0 40px 100px -30px rgba(0,0,0,.5); line-height: 0; transform: scale(.94); transition: transform .6s var(--ease); }
+  .lb.open .lb-stage { transform: none; }
+  .lb-stage img { max-width: 92vw; max-height: 86vh; display: block; }
+  .lb-nav { position: absolute; top: 50%; width: 42px; height: 42px; margin-top: -21px; border-radius: 50%; background: var(--card); box-shadow: var(--shadow-sm); display: grid; place-items: center; color: var(--ink-2); }
+  .lb-nav.prev { left: 20px; transform: rotate(180deg); } .lb-nav.next { right: 20px; }
+  .lb-x { position: absolute; top: 18px; right: 20px; width: 38px; height: 38px; border-radius: 50%; background: var(--card); box-shadow: var(--shadow-sm); display: grid; place-items: center; color: var(--ink-2); }
+  .lb-cap { position: absolute; bottom: 22px; font: 12px var(--mono); color: var(--ink-2); }
+
+  .toast { position: fixed; left: 50%; bottom: 28px; z-index: 120; transform: translate(-50%, 20px); opacity: 0; pointer-events: none; padding: 9px 18px; border-radius: 99px; background: var(--ink); color: var(--bg); font-size: 13px; transition: all .5s var(--ease); max-width: 86vw; }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+  @media (max-width: 980px) {
+    body { height: auto; min-height: 100dvh; overflow: auto; }
+    .stage { display: block; }
+    .composer-col { overflow: visible; }
+    .theater-col { padding: 0; height: 0; opacity: 0; }
+    body.split .theater-col { height: auto; padding: 0 14px 20px; opacity: 1; }
+    .theater-card { min-width: 0; height: auto; min-height: 70vh; transform: none; }
+    .theater-body { overflow: visible; }
+    .lib-grid { grid-template-columns: 1fr; }
+    .out-grid { grid-template-columns: 1fr; }
+    .kv { grid-template-columns: 1fr; }
+    .ghost-btn { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; } }
+</style>
+</head>
+<body>
+<div class="aurora"><i></i><i></i></div>
+
+<header>
+  <div class="brand" id="brand" title="回到起点">
+    <div class="brand-mark"></div>
+    <span class="brand-name">workflow</span>
+    <span class="cap-pill">seedream 5.5</span>
+  </div>
+  <div class="header-right">
+    <span class="live-dot" id="liveDot"><i></i><span id="liveTxt">…</span></span>
+    <select class="sel" id="llmSel" title="LLM"></select>
+    <button class="ghost-btn" id="btnNew">新建</button>
+  </div>
+</header>
+
+<main class="stage">
+  <section class="composer-col">
+    <div class="composer-inner">
+      <div class="hero-head"><h1 class="hero-title" id="heroTitle"></h1></div>
+
+      <div class="mode-bar">
+        <div class="segmented" id="seg" data-mode="plan">
+          <div class="seg-thumb"></div>
+          <button class="seg-btn active" data-mode="plan">造流</button>
+          <button class="seg-btn" data-mode="lib">工作流库</button>
+        </div>
+      </div>
+
+      <div id="panelPlan">
+        <div class="turns" id="turns"></div>
+        <div class="composer-card" id="planCard">
+          <textarea class="main-input" id="planInput" rows="3"></textarea>
+          <div class="asset-strip" id="planAssets"></div>
+          <div class="composer-footer">
+            <div class="footer-tools"><button class="icon-btn" id="planAttach" title="附加参考图"></button></div>
+            <div class="footer-actions">
+              <button class="btn-run" id="planGo"><span class="spin"></span><span id="planGoTxt">生成</span></button>
+            </div>
+          </div>
+        </div>
+        <div class="quick" id="planQuick"></div>
+      </div>
+
+      <div id="panelLib" class="hidden">
+        <div class="lib-grid" id="libGrid"></div>
+        <div id="aiBox" class="hidden">
+          <div class="composer-card" id="aiCard">
+            <textarea class="main-input" id="aiInput" rows="2" placeholder="一句话说清楚，AI 自动填槽并运行…"></textarea>
+            <div class="asset-strip" id="aiAssets"></div>
+            <div class="composer-footer">
+              <div class="footer-tools"><button class="icon-btn" id="aiAttach" title="附加图片"></button></div>
+              <div class="footer-actions">
+                <button class="btn-soft" id="aiFill">仅填槽</button>
+                <button class="btn-run" id="aiGo"><span class="spin"></span><span id="aiGoTxt">一句话运行</span></button>
+              </div>
+            </div>
+          </div>
+          <div class="ai-note" id="aiNote"></div>
+          <div class="quick" id="aiQuick"></div>
+        </div>
+      </div>
+
+      <div id="needBox"></div>
+      <div id="formBox"></div>
+    </div>
+  </section>
+
+  <section class="theater-col">
+    <div class="theater-card">
+      <div class="theater-head">
+        <div class="theater-status"><span class="orb" id="liveOrb"></span><span id="liveTitle">就绪</span></div>
+        <div class="theater-meta">
+          <span id="liveTimer"></span>
+          <button class="tiny-btn" id="btnSpec"></button>
+          <button class="tiny-btn" id="btnTool"></button>
+        </div>
+      </div>
+      <div class="theater-body" id="tbody">
+        <div id="dagBox"></div>
+        <div id="planFlow"></div>
+        <div id="runFlow"></div>
+        <div id="outBox"></div>
+      </div>
+      <div class="theater-foot">
+        <div class="foot-info" id="footInfo"></div>
+        <div class="foot-actions" id="footActs"></div>
+      </div>
+
+      <div class="drawer" id="drawer">
+        <div class="scrim" id="drScrim"></div>
+        <div class="panel">
+          <div class="dr-head">
+            <div class="dr-tabs" id="drTabs">
+              <button data-t="spec" class="on">Workflow JSON</button>
+              <button data-t="tool">Agent Tool Schema</button>
+            </div>
+            <div class="dr-acts">
+              <button class="tiny-btn" id="drCopy"></button>
+              <button class="tiny-btn" id="drDown"></button>
+              <button class="icon-btn" id="drClose" title="Esc"></button>
+            </div>
+          </div>
+          <div class="dr-body"><div class="dr-cap" id="drCap"></div><pre class="code" id="drCode"></pre></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="lb" id="lb">
+  <button class="lb-x" id="lbX"></button>
+  <button class="lb-nav prev" id="lbPrev"></button>
+  <button class="lb-nav next" id="lbNext"></button>
+  <div class="lb-stage checker"><img id="lbImg" alt="" /></div>
+  <div class="lb-cap" id="lbCap"></div>
+</div>
+<div class="toast" id="toast"></div>
+<input type="file" id="fileIn" class="hidden" multiple />
+
+<script>
+"use strict";
+/* ───────── helpers ───────── */
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const clone = o => JSON.parse(JSON.stringify(o));
+const fmtMs = ms => ms == null ? "" : ms < 1000 ? Math.round(ms) + "ms" : (ms / 1000).toFixed(ms < 10000 ? 1 : 0) + "s";
+const P = {
+  arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>', x: '<path d="M6 6l12 12M18 6L6 18"/>',
+  bolt: '<path d="M13 2L4 14h7l-1 8 9-12h-7z"/>', lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 018 0v3"/>',
+  pin: '<path d="M12 17v5M9 3h6l-1 6 3 3H7l3-3z"/>', copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 012-2h9"/>',
+  down: '<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>', stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>', plus: '<path d="M12 5v14M5 12h14"/>',
+  clip: '<path d="M21 11l-8.5 8.5a5 5 0 01-7-7L14 4a3.3 3.3 0 014.7 4.7L10 17.4a1.7 1.7 0 01-2.4-2.4L15 7.6"/>',
+  chev: '<path d="M9 6l6 6-6 6"/>', refresh: '<path d="M20 11a8 8 0 10-2.3 5.7M20 4v7h-7"/>', save: '<path d="M5 4h11l3 3v13H5zM8 4v5h7V4M8 20v-6h8v6"/>',
+  code: '<path d="M8 8l-4 4 4 4M16 8l4 4-4 4M14 5l-4 14"/>', warn: '<path d="M12 4l9 16H3zM12 10v4M12 17.5v.01"/>', tool: '<path d="M14.5 6.5a4 4 0 00-5 5L4 17l3 3 5.5-5.5a4 4 0 005-5l-2.5 2.5-2.5-.5-.5-2.5z"/>',
+  ask: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 114 2c-.9.6-1.5 1-1.5 2M12 17v.01"/>'
+};
+const ic = (n, sz = 14) => `<svg width="${sz}" height="${sz}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${P[n]}</svg>`;
+const NODE_SVG = '<svg viewBox="0 0 24 24"><path class="g g-ok" d="M5 12.5l4.5 4.5L19 7.5"/><path class="g g-err" d="M7 7l10 10M17 7L7 17"/><path class="g g-warn" d="M12 6v8M12 18v.01"/><path class="g g-skip" d="M7 12h10"/><path class="g g-cache" d="M13 3L5 14h6l-1 7 8-11h-6z"/></svg>';
+
+function hl(v) {
+  const raw = typeof v === "string" ? v : JSON.stringify(v, null, 2);
+  return raw.replace(/("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g, (m, str, colon, bool) => {
+    if (str) {
+      const body = esc(str).replace(/\{\{.*?\}\}/g, t => `<span class="j-p">${t}</span>`);
+      return colon ? `<span class="j-k">${body}</span>${colon}` : `<span class="j-s">${body}</span>`;
+    }
+    if (bool) return `<span class="j-b">${m}</span>`;
+    return `<span class="j-n">${m}</span>`;
+  });
+}
+function compactDisplay(v) {
+  if (typeof v === "string") return v.startsWith("data:") && v.length > 140 ? `${v.slice(0, 48)}…<DataURL ${Math.round(v.length / 1024)}KB>…${v.slice(-12)}` : v;
+  if (Array.isArray(v)) return v.map(compactDisplay);
+  if (v && typeof v === "object") { const o = {}; for (const k in v) o[k] = compactDisplay(v[k]); return o; }
+  return v;
+}
+const codeBlock = v => `<pre class="code">${hl(compactDisplay(v))}</pre>`;
+let toastT;
+function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("show"), 2600); }
+async function copyText(s) {
+  try { await navigator.clipboard.writeText(s); } catch { const ta = document.createElement("textarea"); ta.value = s; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove(); }
+  toast("已复制");
+}
+function download(name, text) {
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type: "application/json" })); a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+function autoGrow(ta) { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight + 2, 240) + "px"; }
+
+/* ───────── state ───────── */
+const A = {
+  meta: null, llmId: null, mode: "plan",
+  cur: null,                // { spec, uiSchema, tool, source }
+  turns: [], slotVals: {}, sampleSlots: null,
+  resume: false, lastRunId: null,
+  busy: null,               // AbortController while streaming
+  planAssets: [], aiAssets: [], aiSamples: [], savedIds: new Set(),
+  need: null,               // { origin, missing, partial, summary, answers }
+  planFlow: null,
+  drawerTab: "spec", drawerOpen: false, t0: 0, aiNote: ""
+};
+let R = null; // current run view-model
+
+/* ───────── network ───────── */
+async function sse(path, body, on, signal) {
+  const res = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal });
+  if (!(res.headers.get("content-type") || "").includes("event-stream")) {
+    let m = ""; try { const j = await res.json(); m = j.message || JSON.stringify(j); } catch { m = res.statusText; }
+    throw new Error(m || "请求失败");
+  }
+  const reader = res.body.getReader(), dec = new TextDecoder(); let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+    let i;
+    while ((i = buf.indexOf("\n\n")) >= 0) {
+      const block = buf.slice(0, i); buf = buf.slice(i + 2);
+      let ev = "message"; const data = [];
+      for (const ln of block.split("\n")) { if (ln.startsWith("event:")) ev = ln.slice(6).trim(); else if (ln.startsWith("data:")) data.push(ln.slice(5).replace(/^ /, "")); }
+      if (!data.length) continue;
+      let d; try { d = JSON.parse(data.join("\n")); } catch { continue; }
+      on(ev, d);
+    }
+  }
+}
+async function api(path, body) {
+  const res = await fetch(path, { method: body ? "POST" : "GET", headers: body ? { "content-type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
+  return res.json();
+}
+
+/* ───────── uploads ───────── */
+function fileToAsset(file) {
+  return new Promise((resolve, reject) => {
+    const kind = file.type.startsWith("video/") ? "video" : file.type.startsWith("audio/") ? "audio" : "image";
+    const rd = new FileReader();
+    rd.onerror = () => reject(new Error("读取文件失败"));
+    rd.onload = () => {
+      const url = String(rd.result);
+      if (kind !== "image") return resolve({ kind, url, label: file.name, mimeType: file.type });
+      const img = new Image();
+      img.onerror = () => resolve({ kind, url, label: file.name });
+      img.onload = () => {
+        const s = Math.min(1, 1600 / Math.max(img.width, img.height));
+        const standardFmt = file.type === "image/png" || file.type === "image/jpeg";
+        if (s === 1 && standardFmt) return resolve({ kind, url, label: file.name, width: img.width, height: img.height });
+        const c = document.createElement("canvas"); c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
+        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+        const outMime = file.type === "image/jpeg" ? "image/jpeg" : "image/png";
+        resolve({ kind, url: c.toDataURL(outMime, .92), label: file.name, width: c.width, height: c.height });
+      };
+      img.src = url;
+    };
+    rd.readAsDataURL(file);
+  });
+}
+let filePick = null;
+const accOf = k => k === "video" ? "video/*" : k === "audio" ? "audio/*" : k === "image" ? "image/*" : "*/*";
+function pickFiles(accept, cb) { filePick = cb; const f = $("#fileIn"); f.accept = accept || "image/*"; f.value = ""; f.click(); }
+$("#fileIn").addEventListener("change", async e => {
+  const fs = [...e.target.files];
+  if (fs.length && filePick) { try { filePick(await Promise.all(fs.map(fileToAsset))); } catch (err) { toast(err.message); } }
+});
+function renderAssetStrip(id, list) {
+  $(id).innerHTML = list.map((a, i) => `<span class="asset-chip">${a.kind === "image" ? `<img src="${esc(a.url)}" alt="">` : ""}<span>${esc(a.label || a.kind)}</span><button data-rm="${i}" title="移除">${ic("x", 10)}</button></span>`).join("");
+}
+function bindComposer(cardId, inputId, stripId, key, attachId) {
+  const card = $(cardId), strip = $(stripId), add = as => { A[key].push(...as); renderAssetStrip(stripId, A[key]); };
+  $(attachId).innerHTML = ic("clip", 16);
+  $(attachId).onclick = () => pickFiles("image/*", add);
+  strip.addEventListener("click", e => { const b = e.target.closest("[data-rm]"); if (b) { A[key].splice(+b.dataset.rm, 1); renderAssetStrip(stripId, A[key]); } });
+  card.addEventListener("dragover", e => { e.preventDefault(); card.classList.add("dragover"); });
+  card.addEventListener("dragleave", () => card.classList.remove("dragover"));
+  card.addEventListener("drop", async e => { e.preventDefault(); card.classList.remove("dragover"); const fs = [...e.dataTransfer.files].filter(f => f.type.startsWith("image/")); if (fs.length) add(await Promise.all(fs.map(fileToAsset))); });
+  $(inputId).addEventListener("paste", async e => { const fs = [...(e.clipboardData?.files || [])].filter(f => f.type.startsWith("image/")); if (fs.length) { e.preventDefault(); add(await Promise.all(fs.map(fileToAsset))); } });
+  $(inputId).addEventListener("input", e => autoGrow(e.target));
+}
+
+/* ───────── slot values ↔ payload ───────── */
+const fields = () => A.cur?.uiSchema?.fields || [];
+const isMedia = f => f.kind !== "text" && f.kind !== "choice";
+const presetOf = (f, id) => (f.presets || []).find(p => p.id === id);
+function itemFromRaw(f, v) {
+  if (v == null || v === "") return null;
+  if (typeof v === "string") {
+    if (v.startsWith("preset:")) return { presetId: v.slice(7) };
+    const pr = (f.presets || []).find(p => p.asset?.url === v);
+    return pr ? { presetId: pr.id } : { asset: { kind: f.kind, url: v, label: "外部素材" } };
+  }
+  if (typeof v === "object" && v.url) {
+    const pr = (f.presets || []).find(p => p.asset?.url === v.url);
+    return pr ? { presetId: pr.id } : { asset: v };
+  }
+  return null;
+}
+function setField(f, raw) {
+  if (isMedia(f)) { const arr = Array.isArray(raw) ? raw : raw != null ? [raw] : []; A.slotVals[f.name] = arr.map(x => itemFromRaw(f, x)).filter(Boolean); }
+  else A.slotVals[f.name] = raw != null ? String(raw) : "";
+}
+function initSlotVals(initial) {
+  A.slotVals = {};
+  for (const f of fields()) setField(f, initial && initial[f.name] !== undefined ? initial[f.name] : f.default);
+}
+function applySlots(raw) { for (const f of fields()) if (raw?.[f.name] !== undefined) setField(f, raw[f.name]); }
+function collectSlots() {
+  const out = {};
+  for (const f of fields()) {
+    const v = A.slotVals[f.name];
+    if (!isMedia(f)) { if (v != null && String(v).trim() !== "") out[f.name] = String(v).trim(); continue; }
+    const items = v || []; if (!items.length) continue;
+    const conv = items.map(it => it.presetId ? (f.multiple ? presetOf(f, it.presetId)?.asset : "preset:" + it.presetId) : it.asset).filter(Boolean);
+    out[f.name] = f.multiple ? conv : conv[0];
+  }
+  return out;
+}
+
+/* ───────── mode / library / thread ───────── */
+function setMode(m) {
+  A.mode = m; $("#seg").dataset.mode = m;
+  $$("#seg .seg-btn").forEach(b => b.classList.toggle("active", b.dataset.mode === m));
+  renderPanels();
+}
+function renderPanels() {
+  $("#panelPlan").classList.toggle("hidden", A.mode !== "plan");
+  $("#panelLib").classList.toggle("hidden", A.mode !== "lib");
+  renderLib(); renderTurns(); renderQuick();
+  $("#planInput").placeholder = A.cur ? "继续说，改这条流…  例如：把最后一张改成 9:16 竖屏" : "描述一条多步流水线，例如：先拆出前景与背景两句提示词，并行生成两张图，再融合成 16:9 海报…";
+  $("#planGoTxt").textContent = A.cur ? "改流" : "生成";
+}
+function renderLib() {
+  const list = A.meta?.workflows || [], g = $("#libGrid");
+  g.innerHTML = list.length ? list.map((w, i) => {
+    const s = w.spec, gen = s.nodes.filter(n => n.type === "generate").length;
+    return `<button class="lib-item ${A.cur && A.cur.spec.meta.id === s.meta.id && A.cur.source === "library" ? "active" : ""}" data-id="${esc(s.meta.id)}" style="animation-delay:${i * 70}ms">
+      <b>${esc(s.meta.name)}</b><p>${esc(s.meta.summary)}</p>
+      <span class="meta"><span>${s.nodes.filter(n => n.type !== "start" && n.type !== "end").length} 步</span><span>${gen} 生图</span>${A.savedIds.has(s.meta.id) ? '<span class="new">新固化</span>' : ""}</span></button>`;
+  }).join("") : '<div class="lib-empty">库中暂无工作流</div>';
+  $("#aiBox").classList.toggle("hidden", !A.cur);
+}
+$("#libGrid").addEventListener("click", e => {
+  const b = e.target.closest(".lib-item"); if (!b || A.busy) return;
+  const w = A.meta.workflows.find(x => x.spec.meta.id === b.dataset.id); if (w) setCurrent(w, "library");
+});
+function renderTurns() {
+  $("#turns").innerHTML = A.turns.slice(-4).map(t => t.role === "u" ? `<div class="turn u">${esc(t.text)}</div>` : `<div class="turn a">${t.text}</div>`).join("");
+}
+function renderQuick() {
+  const ex = A.meta?.dynamicExamples || [];
+  $("#planQuick").innerHTML = ex.filter(e => A.cur ? true : !e.isEditDemo).map(e => `<button class="chip" data-id="${esc(e.id)}" title="${esc(e.intent)}">${esc(e.label)}</button>`).join("");
+  const samples = [], cw = A.cur?.spec;
+  if (cw?.meta.id === "studio.product-dual-poster") samples.push({ t: "用琥珀香氛瓶做极简棚拍风海报" });
+  (cw?.meta.examples || []).forEach(x => samples.push({ t: x.intent }));
+  A.aiSamples = samples;
+  $("#aiQuick").innerHTML = samples.map((s, i) => `<button class="chip" data-i="${i}">${esc(s.t)}</button>`).join("");
+}
+$("#planQuick").addEventListener("click", e => {
+  const b = e.target.closest(".chip"); if (!b) return;
+  const ex = A.meta.dynamicExamples.find(x => x.id === b.dataset.id); if (!ex) return;
+  $("#planInput").value = ex.intent; autoGrow($("#planInput")); $("#planInput").focus();
+  A.sampleSlots = ex.sampleSlots || null;
+});
+$("#aiQuick").addEventListener("click", e => {
+  const b = e.target.closest(".chip"); if (!b) return;
+  $("#aiInput").value = A.aiSamples[+b.dataset.i].t; autoGrow($("#aiInput")); $("#aiInput").focus();
+});
+
+/* ───────── current workflow ───────── */
+function setCurrent(entry, source, opts = {}) {
+  A.cur = { spec: clone(entry.spec), uiSchema: entry.uiSchema, tool: entry.tool, source };
+  if (!opts.keepRun) { A.lastRunId = null; A.resume = false; }
+  initSlotVals(opts.initialSlots);
+  if (opts.fillSamples) fillSamples();
+  R = null; A.need = null; A.aiNote = "";
+  document.body.classList.add("split");
+  renderAll();
+}
+function fillSamples() {
+  const s = A.sampleSlots; if (!s) return;
+  const texts = fields().filter(f => f.kind === "text");
+  for (const f of texts) if (!A.slotVals[f.name] && s[f.name] != null) A.slotVals[f.name] = String(s[f.name]);
+  const still = texts.filter(f => !A.slotVals[f.name]), vals = Object.values(s);
+  if (still.length === 1 && vals.length === 1) A.slotVals[still[0].name] = String(vals[0]);
+}
+function renderAll() {
+  renderPanels(); renderForm(); renderNeed(); renderDag(); renderRunFlow(); renderOutputs(); renderFoot(); renderDrawer(); renderHead();
+  $("#aiNote").textContent = A.aiNote || "";
+}
+
+/* ───────── slots form ───────── */
+function renderForm() {
+  const box = $("#formBox");
+  if (!A.cur) { box.innerHTML = ""; return; }
+  const fs = fields(), resumable = !!A.lastRunId, busy = !!A.busy;
+  const body = fs.map(f => {
+    const v = A.slotVals[f.name], n = esc(f.name);
+    let w = "";
+    if (f.kind === "choice") {
+      const opts = f.options || [];
+      w = `<div class="opts">${opts.map(o => `<button class="opt ${v === o.value ? "on" : ""}" data-act="opt" data-n="${n}" data-v="${esc(o.value)}" title="${esc(o.description || "")}">${esc(o.label)}</button>`).join("")}</div>`;
+      if (f.allowCustom || !opts.length) w += `<input class="f-text f-custom" data-n="${n}" data-act="txt" placeholder="自定义…" value="${opts.some(o => o.value === v) ? "" : esc(v)}" />`;
+    } else if (!isMedia(f)) {
+      if (f.options?.length) w += `<div class="opts" style="margin-bottom:8px">${f.options.map(o => `<button class="opt" data-act="opt" data-n="${n}" data-v="${esc(o.value)}" title="${esc(o.description || "")}">${esc(o.label)}</button>`).join("")}</div>`;
+      w += `<textarea class="f-text" rows="2" data-n="${n}" data-act="txt" placeholder="${esc(f.description || "")}">${esc(v)}</textarea>`;
+    } else {
+      const items = v || [], locked = f.allowUpload === false, tiles = [];
+      (f.presets || []).forEach(p => {
+        tiles.push(`<button class="pcard ${items.some(it => it.presetId === p.id) ? "on" : ""}" data-act="preset" data-n="${n}" data-v="${esc(p.id)}" title="${esc(p.description || "")}"><img src="${esc(p.asset.url)}" alt=""><span>${esc(p.label)}</span></button>`);
+      });
+      items.forEach((it, i) => { if (it.asset) tiles.push(`<div class="pcard on">${it.asset.kind === "image" ? `<img src="${esc(it.asset.url)}" alt="">` : ""}<span>${esc(it.asset.label || it.asset.kind)}</span><button class="rm" data-act="rmup" data-n="${n}" data-i="${i}">${ic("x", 10)}</button></div>`); });
+      if (!locked) tiles.push(`<div class="pcard up"><button class="up-tile" data-act="upload" data-n="${n}">${ic("plus", 16)}<span>上传</span></button></div>`);
+      w = `<div class="presets">${tiles.join("")}</div>`;
+    }
+    const lock = isMedia(f) && f.allowUpload === false ? `<span class="lock-tag">${ic("lock", 10)}仅限预设</span>` : "";
+    return `<div class="field" data-field="${n}"><div class="f-label">${f.required ? '<span class="req"></span>' : ""}<b>${esc(f.label)}</b><span class="nm">${n}</span>${lock}</div>${f.description ? `<div class="f-hint">${esc(f.description)}</div>` : ""}${w}</div>`;
+  }).join("");
+  box.innerHTML = `<div class="form-card"><div class="form-title"><b>${esc(A.cur.spec.meta.name)}</b><span>${fs.length} 个插槽</span></div>${body}
+    <div class="form-foot"><button class="toggle ${A.resume && resumable ? "on" : ""}" id="tgResume" ${resumable ? "" : "disabled"}><i></i>复用上次缓存</button>
+    <button class="btn-run ${busy ? "stop" : ""}" id="runBtn">${busy ? ic("stop", 14) + "停止" : "运行" + ic("arrow", 14)}</button></div></div>`;
+  $$("#formBox textarea.f-text").forEach(autoGrow);
+}
+const formBox = $("#formBox");
+formBox.addEventListener("input", e => {
+  const t = e.target.closest("[data-act=txt]"); if (!t) return;
+  A.slotVals[t.dataset.n] = t.value; if (t.tagName === "TEXTAREA") autoGrow(t);
+});
+formBox.addEventListener("click", e => {
+  if (e.target.closest("#runBtn")) return A.busy ? stopBusy() : doRun({});
+  if (e.target.closest("#tgResume")) { A.resume = !A.resume; return renderForm(); }
+  const b = e.target.closest("[data-act]"); if (!b) return;
+  const n = b.dataset.n, f = fields().find(x => x.name === n), act = b.dataset.act; if (!f) return;
+  if (act === "opt") { A.slotVals[n] = b.dataset.v; renderForm(); }
+  else if (act === "preset") {
+    const cur = A.slotVals[n] || [], id = b.dataset.v, has = cur.some(i => i.presetId === id);
+    A.slotVals[n] = f.multiple ? (has ? cur.filter(i => i.presetId !== id) : [...cur, { presetId: id }]) : (has ? [] : [{ presetId: id }]);
+    renderForm();
+  } else if (act === "upload") pickFiles(accOf(f.kind), as => addUploads(f, as));
+  else if (act === "rmup") { A.slotVals[n].splice(+b.dataset.i, 1); renderForm(); }
+});
+function addUploads(f, as) {
+  const cur = f.multiple ? (A.slotVals[f.name] || []) : [];
+  A.slotVals[f.name] = [...cur, ...as.map(a => ({ asset: a }))].slice(0, f.multiple ? 20 : 1); renderForm();
+}
+formBox.addEventListener("dragover", e => { const fl = e.target.closest(".field"); if (fl && fl.querySelector("[data-act=upload]")) { e.preventDefault(); fl.classList.add("dragover"); } });
+formBox.addEventListener("dragleave", e => { e.target.closest?.(".field")?.classList.remove("dragover"); });
+formBox.addEventListener("drop", async e => {
+  const fl = e.target.closest(".field"); if (!fl) return; fl.classList.remove("dragover");
+  const f = fields().find(x => x.name === fl.dataset.field); if (!f || !isMedia(f) || f.allowUpload === false) return;
+  e.preventDefault(); addUploads(f, await Promise.all([...e.dataTransfer.files].map(fileToAsset)));
+});
+function flashFields(names) {
+  requestAnimationFrame(() => names.forEach(n => { const el = $(`[data-field="${CSS.escape(n)}"]`); if (el) { el.classList.remove("flash"); void el.offsetWidth; el.classList.add("flash"); } }));
+}
+
+/* ───────── need_input card ───────── */
+const needOk = () => A.need && A.need.missing.every(m => { const a = A.need.answers[m.slotName]; return a != null && a !== ""; });
+function renderNeed() {
+  const box = $("#needBox"), N = A.need;
+  if (!N) { box.innerHTML = ""; return; }
+  const items = N.missing.map(m => {
+    const f = fields().find(x => x.name === m.slotName), ans = N.answers[m.slotName], n = esc(m.slotName);
+    const isMed = m.kind !== "text" && m.kind !== "choice";
+    let w = "";
+    if (m.options?.length) w += `<div class="opts">${m.options.map(o => `<button class="opt ${ans === o.value ? "on" : ""}" data-act="nopt" data-n="${n}" data-v="${esc(o.value)}" title="${esc(o.description || "")}">${esc(o.label)}</button>`).join("")}</div>`;
+    if (m.presets?.length) w += `<div class="presets">${m.presets.map(p => { const full = f && presetOf(f, p.id); return `<button class="pcard ${ans === "preset:" + p.id ? "on" : ""}" data-act="npreset" data-n="${n}" data-v="${esc(p.id)}">${full ? `<img src="${esc(full.asset.url)}" alt="">` : ""}<span>${esc(p.label)}</span></button>`; }).join("")}</div>`;
+    if (isMed && m.allowUpload !== false) w += `<div style="margin-top:8px"><button class="up-tile row" data-act="nupload" data-n="${n}" data-k="${esc(m.kind)}">${ic("plus", 14)}<span>${ans && typeof ans === "object" ? esc(ans.label || "已上传") : "上传"}</span></button></div>`;
+    if (!isMed && (!m.options?.length || m.allowCustom)) w += `<input class="f-text" style="${m.options?.length ? "margin-top:8px" : ""}" data-act="ntxt" data-n="${n}" placeholder="${esc(m.label)}" value="${m.options?.some(o => o.value === ans) ? "" : esc(typeof ans === "string" ? ans : "")}" />`;
+    return `<div class="q"><p>${esc(m.question)}<em>${n}</em></p>${w}</div>`;
+  }).join("");
+  box.innerHTML = `<div class="need"><h4>${ic("ask", 18)}还差一点</h4>${N.summary ? `<div class="sum">${esc(N.summary)}</div>` : ""}${items}
+    <div class="need-foot"><button class="btn-soft" data-act="ncancel">取消</button><button class="btn-run" data-act="ngo" ${needOk() ? "" : "disabled"}>${N.origin === "fill" ? "填入" : "继续运行"}${ic("arrow", 14)}</button></div></div>`;
+}
+$("#needBox").addEventListener("input", e => {
+  const t = e.target.closest("[data-act=ntxt]"); if (!t || !A.need) return;
+  A.need.answers[t.dataset.n] = t.value.trim();
+  const go = $("#needBox [data-act=ngo]"); if (go) go.disabled = !needOk();
+});
+$("#needBox").addEventListener("click", e => {
+  const b = e.target.closest("[data-act]"); if (!b || !A.need) return;
+  const act = b.dataset.act, n = b.dataset.n;
+  if (act === "nopt") A.need.answers[n] = b.dataset.v;
+  else if (act === "npreset") A.need.answers[n] = "preset:" + b.dataset.v;
+  else if (act === "nupload") return pickFiles(accOf(b.dataset.k), as => { A.need.answers[n] = as[0]; renderNeed(); });
+  else if (act === "ncancel") { A.need = null; renderNeed(); return setTheaterIdle(); }
+  else if (act === "ngo") return continueNeed();
+  renderNeed();
+});
+function continueNeed() {
+  const N = A.need; if (!N || !needOk()) return;
+  const merged = { ...(N.partial && Object.keys(N.partial).length ? N.partial : collectSlots()) };
+  for (const m of N.missing) merged[m.slotName] = N.answers[m.slotName];
+  applySlots(merged);
+  const origin = N.origin; A.need = null;
+  renderNeed(); renderForm(); flashFields(N.missing.map(m => m.slotName));
+  if (origin === "fill") { toast("已填入"); return setTheaterIdle(); }
+  doRun({ slots: merged });
+}
+
+/* ───────── DAG ───────── */
+function levelsOf(spec) {
+  const ids = spec.nodes.map(n => n.id), lv = {}, ins = {};
+  ids.forEach(i => { ins[i] = []; });
+  spec.edges.forEach(e => { if (ins[e.to]) ins[e.to].push(e.from); });
+  const get = id => { if (lv[id] != null) return lv[id]; lv[id] = 0; lv[id] = ins[id].length ? 1 + Math.max(...ins[id].map(get)) : 0; return lv[id]; };
+  ids.forEach(get);
+  const cols = []; ids.forEach(id => { (cols[lv[id]] = cols[lv[id]] || []).push(id); });
+  return cols.filter(Boolean);
+}
+const nodeById = id => A.cur?.spec.nodes.find(n => n.id === id);
+let dagRO = null;
+function renderDag() {
+  const box = $("#dagBox");
+  if (!A.cur) { box.innerHTML = ""; return; }
+  const spec = A.cur.spec, cols = levelsOf(spec), par = Math.max(...cols.map(c => c.length));
+  box.innerHTML = `<div class="dag-wrap"><div class="dag-top"><b>${esc(spec.meta.name)}</b><span>${spec.nodes.filter(n => n.type !== "start" && n.type !== "end").length} 步${par > 1 ? " · 并行 ×" + par : ""}</span></div>
+    <div class="dag"><div class="dag-in" id="dagIn"><svg class="dag-edges" id="dagSvg"></svg>${cols.map(c => `<div class="dag-col">${c.map(id => {
+      const n = nodeById(id), term = n.type === "start" || n.type === "end";
+      return term ? `<div class="dn term s-idle" data-id="${esc(id)}" title="${n.type === "start" ? "开始" : "输出"}"><i class="od"></i></div>`
+        : `<button class="dn s-idle" data-id="${esc(id)}" title="${esc(n.title)}"><span class="dk">${esc(n.type)}</span><i class="od"></i><span class="dt">${esc(n.title)}</span><span class="dg"><span class="c">${ic("bolt", 11)}</span><span class="p">${ic("pin", 11)}</span></span></button>`;
+    }).join("")}</div>`).join("")}</div></div></div>`;
+  syncDag(); requestAnimationFrame(drawEdges);
+  if (window.ResizeObserver) { dagRO?.disconnect(); dagRO = new ResizeObserver(drawEdges); dagRO.observe($("#dagIn")); }
+}
+function drawEdges() {
+  const inner = $("#dagIn"), svg = $("#dagSvg"); if (!inner || !svg || !A.cur) return;
+  const base = inner.getBoundingClientRect();
+  svg.setAttribute("viewBox", `0 0 ${base.width} ${base.height}`);
+  svg.innerHTML = A.cur.spec.edges.map(e => {
+    const a = $(`.dn[data-id="${CSS.escape(e.from)}"]`), b = $(`.dn[data-id="${CSS.escape(e.to)}"]`); if (!a || !b) return "";
+    const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+    const x1 = ra.right - base.left, y1 = ra.top + ra.height / 2 - base.top, x2 = rb.left - base.left, y2 = rb.top + rb.height / 2 - base.top, dx = Math.max(14, (x2 - x1) / 2);
+    return `<path data-e="${esc(e.from)}>${esc(e.to)}" d="M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}"/>`;
+  }).join("");
+  syncDag();
+}
+function nodeClass(n) {
+  if (!n) return "s-idle";
+  if (n.status === "running") return "s-running";
+  if (n.status === "succeeded") return n.cached ? "s-cache" : "s-ok";
+  if (n.status === "failed") return "s-err";
+  if (n.status === "unknown") return "s-warn";
+  if (n.status === "skipped") return "s-skip";
+  return "s-idle";
+}
+function syncDag() {
+  if (!A.cur) return;
+  $$("#dagBox .dn").forEach(el => {
+    const n = R?.nodes[el.dataset.id], spec = nodeById(el.dataset.id);
+    el.className = el.className.replace(/\bs-\w+\b/g, "").replace(/\s+/g, " ").trim() + " " + nodeClass(n);
+    el.classList.toggle("cached", !!n?.cached && n.status === "succeeded");
+    el.classList.toggle("pinned", !!spec?.pinned);
+  });
+  $$("#dagSvg path").forEach(p => {
+    const [f, t] = p.dataset.e.split(">"), a = R?.nodes[f], b = R?.nodes[t];
+    p.setAttribute("class", a?.status === "succeeded" ? (b?.status === "running" ? "flow" : a.cached ? "cached" : "done") : "");
+  });
+}
+$("#dagBox").addEventListener("click", e => {
+  const dn = e.target.closest(".dn"); if (!dn || dn.classList.contains("term")) return;
+  const n = R?.nodes[dn.dataset.id]; if (!n) return;
+  n.userOpen = !effOpen(n); syncNode(n, true);
+  $(`#runFlow .step[data-id="${CSS.escape(n.id)}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" });
+});
+
+/* ───────── theater head / timer ───────── */
+let tick = 0, lastHead = "";
+function setHead(state, title) {
+  $("#liveOrb").className = "orb " + (state || ""); $("#liveTitle").textContent = title || "就绪"; lastHead = state + "|" + title;
+}
+function startTimer() { A.t0 = Date.now(); clearInterval(tick); tick = setInterval(tickAll, 120); tickAll(); }
+function stopTimer() { clearInterval(tick); tickAll(); }
+function tickAll() {
+  const now = Date.now();
+  $("#liveTimer").textContent = A.t0 ? fmtMs(now - A.t0) : "";
+  $$("[data-t0]").forEach(el => { el.textContent = fmtMs(now - +el.dataset.t0); });
+}
+function renderHead() {
+  $("#btnSpec").innerHTML = ic("code", 13) + "Workflow JSON";
+  $("#btnTool").innerHTML = ic("tool", 13) + "Tool Schema";
+  $("#btnSpec").disabled = $("#btnTool").disabled = !A.cur;
+  if (!A.busy && !R && !A.planFlow) setHead("", A.cur ? "已就绪" : "就绪");
+}
+function setTheaterIdle() { if (!A.busy) setHead("", A.cur ? "已就绪" : "就绪"); }
+
+/* ───────── step shell ───────── */
+function stepShell(id, { title, tag, state = "", sub = "", open = false }) {
+  return `<div class="step ${state} ${open ? "open" : ""}" data-id="${esc(id)}"><div class="rail"><div class="node">${NODE_SVG}</div></div>
+    <div class="step-main"><button class="step-head" data-act="toggle"><span class="st-title">${esc(title)}</span>${tag ? `<span class="tag">${esc(tag)}</span>` : ""}<span class="st-badges"></span><span class="st-dur"></span><span class="chev">${ic("chev", 13)}</span></button>
+    <div class="step-sub">${sub}</div><div class="step-body"><div class="inner"><div class="pad"></div></div></div></div></div>`;
+}
+
+/* ───────── planning flow ───────── */
+function renderPlanFlow() {
+  const box = $("#planFlow"), F = A.planFlow;
+  if (!F) { box.innerHTML = ""; return; }
+  if (F.collapsed) {
+    box.innerHTML = `<div class="flow" style="padding-bottom:0">${stepShell("plan-sum", { title: F.isEdit ? "对话改流" : "规划", tag: `${F.steps.length} 轮`, state: "ok", sub: esc(F.summary || ""), open: !!F.open })}</div>`;
+    const el = $("#planFlow .step"); $(".st-dur", el).textContent = fmtMs(F.total);
+    $(".pad", el).innerHTML = F.steps.map(s => `<div class="trace"><div class="tr s-${s.state === "ok" ? "ok" : s.state === "err" ? "err" : "warn"}"><i class="td"></i><div><div class="tl"><b>${esc(s.title)}</b><em>${fmtMs(s.dur)}</em></div><div class="tx">${s.sub}${s.body || ""}</div></div></div></div>`).join("");
+    return;
+  }
+  box.innerHTML = `<div class="flow">${F.steps.map((s, i) => stepShell("p" + i, { title: s.title, tag: s.tag, state: s.state, sub: s.sub, open: s.open })).join("")}${F.final || ""}</div>`;
+  $$("#planFlow .step[data-id]").forEach((el, i) => {
+    const s = F.steps[i]; if (!s) return;
+    $(".pad", el).innerHTML = s.body || "";
+    if (s.t0 && s.state === "running") $(".st-dur", el).innerHTML = `<span data-t0="${s.t0}"></span>`; else if (s.dur) $(".st-dur", el).textContent = fmtMs(s.dur);
+  });
+  tickAll();
+}
+$("#planFlow").addEventListener("click", e => {
+  const h = e.target.closest("[data-act=toggle]"); if (!h || !A.planFlow) return;
+  const el = h.closest(".step"), open = el.classList.toggle("open"), F = A.planFlow;
+  if (F.collapsed) F.open = open; else { const i = $$("#planFlow .step[data-id]").indexOf(el); if (F.steps[i]) F.steps[i].open = open; }
+});
+const usageChips = u => Object.entries(u || {}).filter(([, v]) => typeof v === "number").map(([k, v]) => `<span class="mchip">${esc(k)} ${v}</span>`).join("");
+
+async function doPlan(intent) {
+  if (!intent || A.busy) return;
+  const existing = A.cur ? clone(A.cur.spec) : null, isEdit = !!existing, assets = A.planAssets.slice();
+  A.turns.push({ role: "u", text: intent }); renderTurns();
+  $("#planInput").value = ""; autoGrow($("#planInput")); A.planAssets = []; renderAssetStrip("#planAssets", A.planAssets);
+  document.body.classList.add("split");
+  R = null; $("#runFlow").innerHTML = ""; $("#outBox").innerHTML = ""; A.need = null; renderNeed();
+  const F = A.planFlow = { steps: [], isEdit, collapsed: false };
+  renderPlanFlow(); renderFoot(); renderHead();
+  const ctl = new AbortController(); A.busy = ctl; setBusyUi(true); setHead("running", isEdit ? "改流中" : "规划中"); startTimer();
+  let finished = false;
+  try {
+    await sse("/api/plan/stream", { intent, llmId: A.llmId, ...(existing ? { existingSpec: existing } : {}), ...(assets.length ? { assets } : {}) }, (ev, d) => {
+      if (ev === "plan_start") {
+        const title = d.isRepair ? `校验自修 · 第 ${d.attempt} 轮` : `${d.isEdit ? "对话改流" : "规划"} · 第 ${d.attempt} 轮`;
+        F.steps.push({ title, tag: d.isRepair ? "repair" : d.isEdit ? "edit" : "plan", state: "running", sub: d.isRepair ? "按校验问题重新构图…" : "LLM 构图中…", open: true, t0: Date.now() });
+        setHead("running", title); renderPlanFlow(); stick();
+      } else if (ev === "plan_attempt") {
+        const s = F.steps[F.steps.length - 1], t = d.trace || {}; if (!s) return;
+        s.dur = t.durationMs; s.t0 = null;
+        if (t.status === "ready") { s.state = "ok"; s.sub = "通过静态校验"; s.open = false; }
+        else if (t.status === "invalid_json") { s.state = "warn"; s.sub = "输出不是合法 JSON · 自动重试"; }
+        else { s.state = "warn"; s.sub = "静态校验未通过 · 进入自修"; s.body = `<div class="tx"><ul style="margin:0 0 0 16px;padding:0;color:var(--warn);font-size:12.5px;line-height:1.7">${(t.issues || []).map(i => `<li>${esc(i)}</li>`).join("")}</ul></div>`; }
+        if (t.usage) s.body = (s.body || "") + `<div class="chips">${usageChips(t.usage)}</div>`;
+        renderPlanFlow();
+      } else if (ev === "final") { finished = true; onPlanFinal(d, isEdit); }
+    }, ctl.signal);
+  } catch (err) {
+    if (err.name === "AbortError") setHead("warn", "已停止");
+    else { setHead("err", "规划失败"); toast(err.message); A.turns.push({ role: "a", text: `<b>失败</b> · ${esc(err.message)}` }); renderTurns(); }
+  } finally {
+    A.busy = null; setBusyUi(false); stopTimer();
+    if (!finished && A.planFlow === F) { F.steps.forEach(s => { if (s.state === "running") { s.state = "warn"; s.t0 = null; } }); renderPlanFlow(); }
+    renderForm(); renderFoot();
+  }
+}
+function onPlanFinal(d, isEdit) {
+  const F = A.planFlow;
+  if (!d.ok) {
+    const s = F.steps[F.steps.length - 1]; if (s) { s.state = "err"; s.t0 = null; }
+    F.final = `<div class="step err"><div class="rail"><div class="node">${NODE_SVG}</div></div><div class="step-main"><div class="step-head"><span class="st-title">规划失败</span></div><div class="step-sub">${esc(d.message || "")}</div>${(d.issues || []).length ? `<div class="pad"><pre class="code">${esc(d.issues.join("\n"))}</pre></div>` : ""}</div></div>`;
+    renderPlanFlow(); setHead("err", "规划失败");
+    A.turns.push({ role: "a", text: `<b>未能生成</b> · ${esc(d.message || "")}` }); renderTurns(); return;
+  }
+  F.total = F.steps.reduce((a, s) => a + (s.dur || 0), 0); F.summary = d.summary || ""; F.collapsed = true; F.open = false;
+  setCurrent({ spec: d.spec, uiSchema: d.uiSchema, tool: d.tool }, "dynamic", { keepRun: isEdit, initialSlots: d.initialSlots, fillSamples: !isEdit });
+  A.planFlow = F; A.resume = isEdit && !!A.lastRunId; A.sampleSlots = null;
+  renderPlanFlow(); renderForm(); setHead("ok", "工作流就绪");
+  A.turns.push({ role: "a", text: `<b>${esc(d.spec.meta.name)}</b> · ${esc(d.summary || "已就绪")}` });
+  renderTurns(); toast(isEdit ? "已改流" : "工作流已生成");
+}
+
+/* ───────── run view-model & Manus steps ───────── */
+function newRun(spec) {
+  const nodes = {};
+  spec.nodes.forEach(n => { nodes[n.id] = { id: n.id, type: n.type, title: n.title || n.id, status: "queued", cached: false, events: [], state: null, rev: 0, userOpen: undefined }; });
+  return { runId: null, status: "running", nodes, slots: null, fill: null, outputs: null, banner: null, snapshot: null, cachedCount: 0, preOpen: false };
+}
+const effOpen = n => n.userOpen !== undefined ? n.userOpen : (n.status === "running" || n.status === "failed" || n.status === "unknown");
+const dirty = new Set(); let dirtyPre = false, raf = 0;
+function syncNode(n, now) { dirty.add(n.id); if (now) flush(); else if (!raf) raf = requestAnimationFrame(flush); }
+function syncPre() { dirtyPre = true; if (!raf) raf = requestAnimationFrame(flush); }
+function flush() {
+  raf = 0; if (!R) { dirty.clear(); return; }
+  if (dirtyPre) { dirtyPre = false; renderPre(); }
+  dirty.forEach(id => updateStep(R.nodes[id])); dirty.clear();
+  syncDag(); renderHead2(); stick();
+}
+const listNodes = spec => levelsOf(spec).map(c => c.filter(id => { const t = nodeById(id).type; return t === "llm" || t === "generate"; })).filter(c => c.length);
+function renderRunFlow() {
+  const box = $("#runFlow");
+  if (!A.cur || !R) { box.innerHTML = ""; return; }
+  const mk = id => { const n = R.nodes[id]; return stepShell(id, { title: n.title, tag: n.type, state: stepState(n), open: effOpen(n) }); };
+  box.innerHTML = `<div class="flow"><div id="bannerBox" class="banner"></div><div id="preBox"></div>${listNodes(A.cur.spec).map(g => g.length > 1 ? `<div class="par"><span class="par-l">并行 · ${g.length}</span>${g.map(mk).join("")}</div>` : mk(g[0])).join("")}</div>`;
+  $$("#runFlow .step[data-id]").forEach(el => { const n = R.nodes[el.dataset.id]; if (n) updateStep(n); });
+  renderPre(); renderBanner();
+}
+function stepState(n) {
+  return { running: "running", failed: "err", unknown: "warn", skipped: "skip" }[n.status] || (n.status === "succeeded" ? (n.cached ? "cache" : "ok") : "");
+}
+function nodeSub(n) {
+  const spec = nodeById(n.id);
+  if (n.status === "queued") return "等待上游";
+  if (n.status === "skipped") return "未执行";
+  if (n.status === "running") {
+    if (n.type === "llm") return "拆解中…";
+    const last = n.events[n.events.length - 1];
+    if (!last) return spec?.pinned ? "确定性回放…" : "准备中…";
+    return { vault: "素材隔离…", route_start: "路由选择…", route_done: "参数编译…", compile_start: `参数编译 · 第 ${last.attempt} 次${last.isRepair ? "（自修）" : ""}`, compile_attempt: last.step?.status === "ready" ? "校验通过 · 提交中…" : "校验未过 · 自修…", execute_start: last.isReplay ? "确定性回放 · 0 LLM" : "提交执行…", execute_done: "取回结果…" }[last.type] || "运行中…";
+  }
+  if (n.status === "failed") return esc(n.state?.error?.message || "失败");
+  if (n.status === "unknown") return "提交结果不明 · 已熔断，防止重复扣费";
+  if (n.cached) return "命中缓存 · 复用上次结果";
+  if (n.type === "llm") { const f = n.state?.output?.fields; return f ? esc(Object.keys(f).join(" · ")) : "完成"; }
+  return n.state?.address ? esc(n.state.address) : "完成";
+}
+function updateStep(n) {
+  if (!n) return;
+  const el = $(`#runFlow .step[data-id="${CSS.escape(n.id)}"]`); if (!el) return;
+  const open = effOpen(n), spec = nodeById(n.id), badges = [];
+  el.className = `step ${stepState(n)} ${open ? "open" : ""}`;
+  $(".step-sub", el).innerHTML = nodeSub(n);
+  if (n.cached && n.status === "succeeded") badges.push(`<span class="badge cache">${ic("bolt")}命中缓存</span>`);
+  if (spec?.pinned) badges.push(`<span class="badge pin">${ic("pin")}已锁定</span>`);
+  if (n.status === "unknown") badges.push(`<span class="badge danger">${ic("warn")}防双扣熔断</span>`);
+  const bd = $(".st-badges", el), html = badges.join(""); if (bd.innerHTML !== html) bd.innerHTML = html;
+  const dur = $(".st-dur", el);
+  if (n.status === "running" && n.t0) { if (!$("[data-t0]", dur)) dur.innerHTML = `<span data-t0="${n.t0}"></span>`; } else dur.textContent = n.cached ? "" : fmtMs(n.state?.durationMs);
+  const key = [n.rev, spec?.pinned ? 1 : 0, A.busy ? 1 : 0, n.status].join("|");
+  if (open && el.dataset.brev !== key) { $(".pad", el).innerHTML = nodeBody(n); el.dataset.brev = key; }
+  tickAll();
+}
+$("#runFlow").addEventListener("click", e => {
+  const pt = e.target.closest("[data-pre-toggle]");
+  if (pt && R) { R.preOpen = !R.preOpen; pt.closest(".step").classList.toggle("open", R.preOpen); return; }
+  const act = e.target.closest("[data-act]"); if (!act) return;
+  const a = act.dataset.act;
+  if (a === "toggle") { const n = R?.nodes[act.closest(".step")?.dataset.id]; if (n) { n.userOpen = !effOpen(n); syncNode(n, true); } }
+  else if (a === "pin") doPin(act.dataset.id);
+  else if (a === "rerun") doRun({ onlyNodeId: act.dataset.id, forceResume: true });
+  else if (a === "ack") doAck();
+});
+
+function routerRows(n) {
+  let evs = n.events; const tr = n.state?.routerTrace;
+  if (!evs.length && tr) {
+    evs = [{ type: "vault", ...tr.vaultSummary }];
+    if (tr.route) evs.push({ type: "route_done", step: tr.route });
+    (tr.compileAttempts || []).forEach(c => { evs.push({ type: "compile_start", attempt: c.attempt, address: c.address, isRepair: c.attempt > 1 }); evs.push({ type: "compile_attempt", step: c }); });
+    (tr.executionAttempts || []).forEach(x => { evs.push({ type: "execute_start", address: x.address }); evs.push({ type: "execute_done", step: x }); });
+  }
+  const rows = []; let route = null, comp = null, exec = null;
+  for (const ev of evs) {
+    if (ev.type === "vault") {
+      const as = ev.assets || [];
+      rows.push({ k: "Vault", s: "ok", t: as.length ? `${as.length} 个素材已隔离为引用，LLM 看不到真实 URL` : "无素材引用", chips: [ev.promptLocked ? '<span class="mchip ok">提示词锁定</span>' : '<span class="mchip">提示词可改写</span>', ...as.map(a => `<span class="mchip">${esc(a.ref)} · ${esc(a.kind)}${a.roleHint ? " · " + esc(a.roleHint) : ""}</span>`)] });
+    } else if (ev.type === "route_start") { route = { k: "Route", s: "run", t: "选择能力…" }; rows.push(route); }
+    else if (ev.type === "route_done") {
+      const s = ev.step || {}; if (!route) { route = { k: "Route" }; rows.push(route); }
+      Object.assign(route, { s: "ok", ms: s.durationMs, t: s.skipped ? `已指定目标，跳过路由 → <b>${esc(s.primary)}</b>` : `<b>${esc(s.primary)}</b> · ${esc(s.reason || "")}`, chips: (s.fallbacks || []).map(f => `<span class="mchip">fallback ${esc(f)}</span>`) });
+    } else if (ev.type === "compile_start") { comp = { k: ev.isRepair ? "Repair" : "Compile", s: "run", t: `第 ${ev.attempt} 次编译 → ${esc(ev.address)}` }; rows.push(comp); }
+    else if (ev.type === "compile_attempt") {
+      const s = ev.step || {}; if (!comp) { comp = { k: "Compile" }; rows.push(comp); }
+      const okk = s.status === "ready";
+      Object.assign(comp, { s: okk ? "ok" : "warn", ms: s.durationMs, t: `第 ${s.attempt} 次 · ${okk ? "校验通过" : s.status === "need_input" ? "缺少输入" : s.status === "invalid_json" ? "JSON 无效，重试" : "校验未过，进入自修"}${ev.summary ? " · " + esc(ev.summary) : ""}`, issues: s.issues, raw: s.rawPlaceholderInput });
+    } else if (ev.type === "execute_start") { exec = { k: ev.isReplay ? "Replay" : "Execute", s: "run", t: ev.isReplay ? `确定性回放 · 0 LLM → ${esc(ev.address)}` : `提交 → ${esc(ev.address)}` }; rows.push(exec); }
+    else if (ev.type === "execute_done") {
+      const s = ev.step || {}; if (!exec) { exec = { k: "Execute" }; rows.push(exec); }
+      const st = s.status === "succeeded" ? "ok" : s.status === "unknown" ? "warn" : "err";
+      Object.assign(exec, { s: st, ms: s.durationMs, t: `${s.status === "succeeded" ? "执行成功" : s.status === "unknown" ? "结果不明（unknown）" : "执行失败"} · ${esc(s.address)}${s.error?.message ? " · " + esc(s.error.message) : ""}`, chips: [s.taskId ? `<span class="mchip ${st === "warn" ? "warn" : ""}">taskId ${esc(s.taskId)}</span>` : "", s.fallbackTriggered ? `<span class="mchip warn">fallback · ${esc(s.fallbackReason || "")}</span>` : ""].filter(Boolean) });
+    }
+  }
+  return rows;
+}
+const rowsHtml = rows => `<div class="trace">${rows.map((r, i) => `<div class="tr s-${r.s || "run"}" style="animation-delay:${i * 40}ms"><i class="td"></i><div><div class="tl"><b>${r.k}</b>${r.ms != null ? `<em>${fmtMs(r.ms)}</em>` : ""}</div><div class="tx">${r.t || ""}${r.issues?.length ? `<ul>${r.issues.map(i => `<li>${esc(i)}</li>`).join("")}</ul>` : ""}${r.chips?.length ? `<div class="chips">${r.chips.join("")}</div>` : ""}${r.raw ? `<details><summary>占位符入参</summary>${codeBlock(r.raw)}</details>` : ""}</div></div></div>`).join("")}</div>`;
+function assetsHtml(assets, dev) {
+  if (!assets?.length) return "";
+  return `<div class="shots">${assets.map(a => {
+    if (a.kind === "video") return `<div class="shot checker"><video src="${esc(a.url)}" controls playsinline></video></div>`;
+    if (a.kind === "audio") return `<audio src="${esc(a.url)}" controls style="width:100%"></audio>`;
+    if (a.kind !== "image") return `<span class="mchip">${esc(a.kind)} · ${esc(a.label || "")}</span>`;
+    return `<div class="shot checker ${dev ? "dev-wrap" : ""}"><img class="${dev ? "dev" : ""}" data-lb src="${esc(a.url)}" alt="${esc(a.label || "")}"></div>`;
+  }).join("")}</div>`;
+}
+function nodeBody(n) {
+  const spec = nodeById(n.id), st = n.state, out = st?.output; let h = "";
+  if (n.status === "unknown") {
+    const tid = st?.taskId || st?.routerTrace?.executionAttempts?.find(x => x.taskId)?.taskId || "";
+    h += `<div class="callout danger">${ic("warn", 16)}<div class="cb"><b>提交结果不明（unknown）</b><br>上游可能已受理并扣费。为避免双扣，引擎已拦截自动重试${tid ? `，请凭 taskId <code>${esc(tid)}</code> 核实` : ""}。核实后再放行。<br><button class="tiny-btn danger" data-act="ack">我已核实，放行重跑</button></div></div>`;
+  }
+  if (n.status === "failed" && st?.error) h += `<div class="callout warn">${ic("warn", 16)}<div class="cb"><b>${esc(st.error.code || "失败")}</b> · ${esc(st.error.message || "")}${st.error.issues?.length ? `<ul style="margin:6px 0 0 16px">${st.error.issues.map(i => `<li>${esc(i)}</li>`).join("")}</ul>` : ""}<br><button class="tiny-btn" data-act="rerun" data-id="${esc(n.id)}">${ic("refresh", 12)}重跑此节点</button></div></div>`;
+  if (n.type === "llm") {
+    const f = out?.fields;
+    if (!out && n.status === "running") h += '<div class="step-sub">正在拆解提示词…</div>';
+    if (f) h += `<div><div class="sec-l">拆词结果</div>${Object.entries(f).map(([k, v]) => `<div class="kv"><span class="k">${esc(k)}</span><span class="v">${typeof v === "string" ? esc(v) : codeBlock(v)}</span></div>`).join("")}</div>`;
+    if (out?.text && !f) h += `<div class="kv" style="grid-template-columns:1fr"><span class="v">${esc(out.text)}</span></div>`;
+    const u = n.llm?.usage || st?.llmUsage; if (u) h += `<div class="chips">${usageChips(u)}</div>`;
+    if (f) h += `<details><summary>原始 JSON</summary>${codeBlock(f)}</details>`;
+  } else if (n.type === "generate") {
+    const rows = routerRows(n);
+    if (rows.length) h += `<div><div class="sec-l">aigc-router</div>${rowsHtml(rows)}</div>`;
+    else if (n.cached) h += '<div class="step-sub">节点签名未变，直接复用上次产出，未重新执行。</div>';
+    if (st?.compiledInput) h += `<details><summary>原生参数 · compiledInput</summary>${codeBlock(st.compiledInput)}</details>`;
+    if (out?.assets?.length) h += `<div><div class="sec-l">产图</div>${assetsHtml(out.assets, !n.cached)}</div>`;
+    if (n.status === "succeeded" && !A.busy) {
+      const pinned = !!spec?.pinned;
+      h += `<div class="acts"><button class="tiny-btn" data-act="pin" data-id="${esc(n.id)}" ${pinned || !st?.compiledInput || !A.lastRunId ? "disabled" : ""}>${ic("pin", 12)}${pinned ? "已锁定" : "锁定参数"}</button><button class="tiny-btn" data-act="rerun" data-id="${esc(n.id)}">${ic("refresh", 12)}仅重跑此节点</button></div>`;
+    }
+  }
+  return h || '<div class="step-sub">等待中…</div>';
+}
+function renderPre() {
+  const box = $("#preBox"); if (!box || !R) return;
+  if (!R.fill && !R.slots) { box.innerHTML = ""; return; }
+  const fs = R.fill ? R.fill.state : "ok";
+  const st = !R.slots && R.fill?.state === "running" ? "running" : fs === "need_input" ? "warn" : fs === "failed" ? "err" : "ok";
+  const slots = R.slots ? Object.values(R.slots).map(s => `<div class="kv"><span class="k">${esc(s.name)}</span><span class="v">${s.text != null ? esc(s.text) : ""}${s.presetId ? `<span class="mchip">preset:${esc(s.presetId)}</span> ` : ""}${(s.assets || []).map(a => a.kind === "image" ? `<img data-lb src="${esc(a.url)}" alt="">` : `<span class="mchip">${esc(a.kind)}</span>`).join("")}</span></div>`).join("") : "";
+  box.innerHTML = `<div class="step ${st} ${R.preOpen ? "open" : ""}" style="padding-bottom:20px"><div class="rail"><div class="node">${NODE_SVG}</div></div><div class="step-main"><button class="step-head" data-pre-toggle><span class="st-title">${R.fill ? "AI 填槽" : "输入就绪"}</span><span class="tag">slots</span><span class="chev">${ic("chev", 13)}</span></button><div class="step-sub">${R.fill?.summary ? esc(R.fill.summary) : R.slots ? Object.keys(R.slots).length + " 个插槽已解析" : "理解需求，补全插槽…"}</div><div class="step-body"><div class="inner"><div class="pad">${slots}</div></div></div></div></div>`;
+}
+function renderBanner() {
+  const b = $("#bannerBox"); if (!b || !R) return;
+  b.innerHTML = R.banner ? `<div class="callout ${R.banner.kind}">${ic("warn", 16)}<div class="cb">${R.banner.html}</div></div>` : "";
+}
+function renderHead2() {
+  if (!R) return;
+  const gens = Object.values(R.nodes).filter(n => n.type === "llm" || n.type === "generate");
+  R.cachedCount = gens.filter(n => n.cached && n.status === "succeeded").length;
+  if (A.busy) { const t = `运行中 · ${gens.filter(n => n.status === "succeeded").length}/${gens.length}`; if (lastHead !== "running|" + t) setHead("running", t); }
+  renderFoot();
+}
+
+/* ───────── outputs ───────── */
+function isRgba(spec, def) {
+  const m = /\{\{\s*([\w-]+)\./.exec(def.source || ""), n = m && spec.nodes.find(x => x.id === m[1]);
+  return !!(n && ((n.target || "").includes("rgba") || /透明/.test((n.requirements || "") + (n.prompt || ""))));
+}
+function renderOutputs() {
+  const box = $("#outBox");
+  if (!R?.outputs || !Object.keys(R.outputs).length) { box.innerHTML = ""; return; }
+  const spec = A.cur.spec, defs = spec.outputs, outs = R.outputs;
+  const order = defs.map(d => d.name).filter(n => outs[n]).concat(Object.keys(outs).filter(n => !defs.some(d => d.name === n)));
+  let first = true;
+  const cards = order.map((name, i) => {
+    const o = outs[name], def = defs.find(d => d.name === name) || {};
+    const assets = o.assets?.length ? o.assets : o.asset ? [o.asset] : [];
+    if (!assets.length) return `<div class="out txt" style="animation-delay:${i * 120}ms"><div class="sec-l">${esc(name)}</div>${esc(o.text || "")}<div style="margin-top:10px"><button class="tiny-btn" data-act="copy" data-v="${esc(o.text || "")}">${ic("copy", 12)}复制</button></div></div>`;
+    const hero = first && assets.length === 1 && assets[0].kind === "image"; first = false;
+    return `<figure class="out ${hero ? "hero" : ""}" style="animation-delay:${i * 140}ms">${isRgba(spec, def) ? '<span class="rgba-tag">RGBA</span>' : ""}${assetsHtml(assets, true).replace('class="shots"', 'class="shots" style="grid-template-columns:1fr;gap:0"')}<figcaption><span>${esc(o.description || name)}</span><i>${esc(name)}</i></figcaption></figure>`;
+  }).join("");
+  box.innerHTML = `<div class="outs"><div class="outs-h"><b>成品</b><span>${order.length} 项产出</span></div><div class="out-grid">${cards}</div></div>`;
+}
+$("#outBox").addEventListener("click", e => { const c = e.target.closest("[data-act=copy]"); if (c) copyText(c.dataset.v); });
+
+/* ───────── run execution ───────── */
+function setBusyUi(b) {
+  document.body.classList.toggle("busy", b);
+  $("#planGo").classList.toggle("loading", b); $("#aiGo").classList.toggle("loading", b);
+  $("#planGoTxt").textContent = b ? "停止" : A.cur ? "改流" : "生成"; $("#aiGoTxt").textContent = b ? "停止" : "一句话运行";
+  $("#aiFill").disabled = b;
+  const rb = $("#runBtn"); if (rb) { rb.classList.toggle("stop", b); rb.innerHTML = b ? ic("stop", 14) + "停止" : "运行" + ic("arrow", 14); }
+}
+const stopBusy = () => A.busy?.abort();
+$("#planGo").addEventListener("click", () => A.busy ? stopBusy() : doPlan($("#planInput").value.trim()));
+
+async function doRun(o = {}) {
+  if (!A.cur || A.busy) return;
+  const spec = clone(A.cur.spec), intentPath = !!o.intent;
+  const body = { spec, llmId: A.llmId };
+  if ((o.forceResume || A.resume || o.ack || o.onlyNodeId) && A.lastRunId) body.resumeFromRunId = A.lastRunId;
+  if (o.onlyNodeId) body.onlyNodeId = o.onlyNodeId;
+  if (o.ack) body.acknowledgeUnknownNodeIds = o.ack;
+  if (intentPath) { body.intent = o.intent; if (o.existingSlots) body.existingSlots = o.existingSlots; if (o.assets?.length) body.assets = o.assets; }
+  else body.slots = o.slots || collectSlots();
+  A.need = null; renderNeed();
+  R = newRun(spec); document.body.classList.add("split");
+  if (A.planFlow && !A.planFlow.collapsed) { A.planFlow = null; renderPlanFlow(); }
+  renderDag(); renderRunFlow(); $("#outBox").innerHTML = "";
+  const ctl = new AbortController(); A.busy = ctl; setBusyUi(true); renderForm(); setHead("running", "启动中"); startTimer(); renderFoot();
+  try {
+    await sse(intentPath ? "/api/run-by-intent/stream" : "/api/run/stream", body, (ev, d) => onRunEvent(ev, d, intentPath ? "intent" : "run"), ctl.signal);
+  } catch (err) {
+    if (R) {
+      R.banner = err.name === "AbortError"
+        ? { kind: "warn", html: "<b>已停止</b> · 已中断连接。服务端已提交的节点不会被重复扣费，核对后可续跑。" }
+        : { kind: "danger", html: `<b>运行失败</b> · ${esc(err.message)}` };
+      renderBanner();
+    }
+    setHead(err.name === "AbortError" ? "warn" : "err", err.name === "AbortError" ? "已停止" : "失败");
+  } finally {
+    A.busy = null; setBusyUi(false); stopTimer();
+    if (R) Object.values(R.nodes).forEach(n => { if (n.status === "running") n.status = "queued"; });
+    renderRunFlow(); renderDag(); renderForm(); renderFoot();
+  }
+}
+function onRunEvent(ev, d, origin) {
+  const N = id => R?.nodes[id];
+  if (!R && ev !== "final") return;
+  switch (ev) {
+    case "fill_slots_start": R.fill = { state: "running" }; setHead("running", "AI 填槽"); syncPre(); break;
+    case "fill_slots_done": R.fill = { state: d.status, summary: d.summary }; syncPre(); break;
+    case "slots_resolved": R.slots = d.slots; syncPre(); break;
+    case "node_cached": { const n = N(d.nodeId); if (n) { n.status = "succeeded"; n.cached = true; n.rev++; syncNode(n); } break; }
+    case "run_start": R.runId = d.runId; A.lastRunId = d.runId; Object.values(R.nodes).forEach(n => { if (n.type === "start") n.status = "succeeded"; }); setHead("running", "运行中"); syncDag(); break;
+    case "node_start": { const n = N(d.nodeId); if (n) { n.status = "running"; n.t0 = Date.now(); n.cached = false; n.rev++; syncNode(n); } break; }
+    case "router_event": { const n = N(d.nodeId); if (n) { n.events.push(d.event); n.rev++; syncNode(n); } break; }
+    case "llm_node_done": { const n = N(d.nodeId); if (n) { n.llm = { usage: d.usage, fields: d.fields }; n.rev++; syncNode(n); } break; }
+    case "node_done": case "node_failed": case "node_unknown": {
+      const n = N(d.nodeId); if (!n) break;
+      n.state = d.state; n.status = ev === "node_done" ? "succeeded" : ev === "node_failed" ? "failed" : "unknown"; n.cached = false; n.t0 = null; n.rev++;
+      if (ev === "node_unknown") setHead("warn", "已熔断 · 防双扣");
+      syncNode(n); break;
+    }
+    case "run_done": R.status = d.status; if (d.runId) { R.runId = d.runId; A.lastRunId = d.runId; } break;
+    case "final": onRunFinal(d, origin); break;
+  }
+}
+function onRunFinal(d, origin) {
+  const ni = d.status === "need_input" ? (d.fillResult || d) : null;
+  if (ni) {
+    const missing = ni.missing || [];
+    R = null; renderRunFlow(); renderDag();
+    if (!missing.length) { toast((d.errors || [])[0] || "缺少必要输入"); setHead("warn", "等待补充"); return; }
+    A.need = { origin, missing, partial: ni.partialSlots || null, summary: ni.summary || (d.errors || []).join("；"), answers: {} };
+    setHead("warn", "等待补充"); renderNeed(); $("#needBox").scrollIntoView({ block: "nearest", behavior: "smooth" });
+    return;
+  }
+  const snap = d.snapshot;
+  if (snap) {
+    R.snapshot = snap; R.runId = snap.runId; A.lastRunId = snap.runId; R.status = snap.status;
+    for (const [id, s] of Object.entries(snap.nodes || {})) {
+      const n = R.nodes[id]; if (!n) continue;
+      const had = n.state && n.status === "succeeded" && !n.cached;
+      n.status = s.status === "idle" || s.status === "queued" || s.status === "paused" ? "skipped" : s.status;
+      n.cached = !!s.cached && s.status === "succeeded";
+      if (!had) { n.state = s; n.rev++; } else n.state = { ...s, routerTrace: n.state.routerTrace || s.routerTrace, compiledInput: n.state.compiledInput || s.compiledInput };
+      if (snap.status === "succeeded" && (n.type === "start" || n.type === "end")) n.status = "succeeded";
+    }
+    R.outputs = snap.outputs || {};
+    const gens = Object.values(R.nodes).filter(n => n.type === "llm" || n.type === "generate"), cc = gens.filter(n => n.cached).length;
+    if (snap.status === "unknown") {
+      const nid = snap.error?.nodeId, tid = nid && snap.nodes?.[nid]?.taskId;
+      R.banner = { kind: "danger", html: `<b>防双扣熔断</b> · ${esc(snap.error?.message || "存在提交结果不明的节点，已拦截自动重试")}${tid ? `<br>taskId <code>${esc(tid)}</code>` : ""}<br><button class="tiny-btn danger" data-act="ack">我已核实，放行重跑</button>` };
+      setHead("warn", "已熔断 · 防双扣");
+    } else if (snap.status === "failed") { R.banner = { kind: "warn", html: `<b>运行失败</b> · ${esc(snap.error?.message || d.message || "")}` }; setHead("err", "运行失败"); }
+    else if (snap.status === "succeeded") setHead("ok", gens.length && cc === gens.length ? `全部命中缓存 · ${fmtMs(Date.now() - A.t0)}` : `完成 · ${fmtMs(Date.now() - A.t0)}${cc ? ` · ${cc} 步命中缓存` : ""}`);
+    A.resume = false;
+  } else {
+    R.banner = { kind: "danger", html: `<b>运行失败</b> · ${esc(d.message || "未知错误")}${(d.issues || []).length ? "<br>" + d.issues.map(esc).join("<br>") : ""}` };
+    setHead("err", "失败");
+  }
+  renderRunFlow(); renderBanner(); renderOutputs(); renderDag();
+  if (R.outputs && Object.keys(R.outputs).length) setTimeout(() => $("#outBox .outs")?.scrollIntoView({ behavior: "smooth", block: "start" }), 300);
+}
+function doAck() {
+  if (!R || !A.lastRunId) return;
+  const ids = Object.values(R.nodes).filter(n => n.status === "unknown").map(n => n.id), nid = R.snapshot?.error?.nodeId;
+  if (nid && !ids.includes(nid)) ids.push(nid);
+  if (!ids.length) return toast("没有待放行的节点");
+  if (!confirm("放行后会重新提交这些节点，可能产生重复扣费。\n请确认已核实上游任务状态。")) return;
+  doRun({ ack: ids, forceResume: true });
+}
+async function doPin(nodeId) {
+  if (!A.lastRunId) return toast("需要先成功运行一次");
+  try {
+    const r = await api("/api/workflows/pin", { spec: A.cur.spec, runId: A.lastRunId, nodeId });
+    if (!r.ok) throw new Error(r.message || "锁定失败");
+    A.cur.spec = r.spec; if (r.workflow) { A.cur.uiSchema = r.workflow.uiSchema; A.cur.tool = r.workflow.tool; }
+    renderDag(); renderDrawer();
+    if (R) Object.values(R.nodes).forEach(n => syncNode(n));
+    toast("已锁定 · 之后该节点 0 LLM 成本直走 replay");
+  } catch (err) { toast(err.message); }
+}
+
+/* ───────── AI-first: fill / run-by-intent ───────── */
+async function aiRun(fillOnly) {
+  const intent = $("#aiInput").value.trim();
+  if (!intent || !A.cur || A.busy) return;
+  const assets = A.aiAssets.slice();
+  if (!fillOnly) return doRun({ intent, assets });
+  const ctl = new AbortController(); A.busy = ctl; setBusyUi(true); setHead("running", "AI 填槽"); startTimer();
+  $("#aiNote").textContent = "理解需求，补全插槽…";
+  try {
+    await sse("/api/fill/stream", { spec: clone(A.cur.spec), intent, llmId: A.llmId, ...(assets.length ? { assets } : {}) }, (ev, d) => {
+      if (ev !== "final") return;
+      if (d.status === "ready") { applySlots(d.slots); A.aiNote = d.summary || "已填入"; setHead("ok", "已填槽"); renderForm(); flashFields(Object.keys(d.slots)); }
+      else if (d.status === "need_input") {
+        A.need = { origin: "fill", missing: d.missing || [], partial: d.partialSlots || null, summary: d.summary, answers: {} };
+        if (d.partialSlots) applySlots(d.partialSlots);
+        A.aiNote = d.summary || ""; setHead("warn", "等待补充"); renderForm(); renderNeed();
+      } else { A.aiNote = d.message || "填槽失败"; setHead("err", "填槽失败"); }
+      $("#aiNote").textContent = A.aiNote;
+    }, ctl.signal);
+  } catch (err) { if (err.name !== "AbortError") { toast(err.message); setHead("err", "失败"); } else $("#aiNote").textContent = ""; }
+  finally { A.busy = null; setBusyUi(false); stopTimer(); renderForm(); }
+}
+$("#aiGo").addEventListener("click", () => A.busy ? stopBusy() : aiRun(false));
+$("#aiFill").addEventListener("click", () => aiRun(true));
+
+/* ───────── foot / drawer / save ───────── */
+function renderFoot() {
+  const info = $("#footInfo"), acts = $("#footActs");
+  if (!A.cur) { info.textContent = ""; acts.innerHTML = ""; return; }
+  const parts = [A.cur.spec.meta.id];
+  if (A.lastRunId) parts.push("run " + A.lastRunId.slice(-8));
+  if (R?.cachedCount) parts.push(R.cachedCount + " 步缓存");
+  info.textContent = parts.join(" · ");
+  const canResume = !!A.lastRunId && !A.busy && !!R?.snapshot;
+  const html = `${canResume ? `<button class="tiny-btn cache" data-act="resume">${ic("bolt", 12)}增量续跑</button>` : ""}<button class="tiny-btn" data-act="save" ${A.busy ? "disabled" : ""}>${ic("save", 12)}固化到库</button><button class="tiny-btn" data-act="copy">${ic("copy", 12)}复制 JSON</button><button class="tiny-btn" data-act="dl">${ic("down", 12)}workflow.json</button>`;
+  if (acts.dataset.h !== html) { acts.innerHTML = html; acts.dataset.h = html; }
+}
+$("#footActs").addEventListener("click", async e => {
+  const b = e.target.closest("[data-act]"); if (!b || !A.cur || b.disabled) return;
+  const a = b.dataset.act, text = JSON.stringify(A.cur.spec, null, 2);
+  if (a === "copy") copyText(text);
+  else if (a === "dl") download("workflow.json", text);
+  else if (a === "resume") { A.resume = true; doRun({ forceResume: true }); }
+  else if (a === "save") {
+    try {
+      const r = await api("/api/workflows/save", { spec: A.cur.spec });
+      if (!r.ok) throw new Error([r.message, ...(r.issues || [])].filter(Boolean).join("；") || "保存失败");
+      const list = A.meta.workflows, i = list.findIndex(w => w.id === r.workflow.id);
+      if (i >= 0) list[i] = r.workflow; else list.push(r.workflow);
+      A.savedIds.add(r.workflow.id);
+      Object.assign(A.cur, { source: "library", tool: r.workflow.tool, uiSchema: r.workflow.uiSchema });
+      renderLib(); renderDrawer(); toast(`已固化到工作流库 · ${r.workflow.id}`);
+    } catch (err) { toast(err.message); }
+  }
+});
+function openDrawer(tab) { A.drawerTab = tab; A.drawerOpen = true; renderDrawer(); }
+function closeDrawer() { A.drawerOpen = false; renderDrawer(); }
+function renderDrawer() {
+  $("#drawer").classList.toggle("open", A.drawerOpen);
+  $$("#drTabs button").forEach(b => b.classList.toggle("on", b.dataset.t === A.drawerTab));
+  $("#drCopy").innerHTML = ic("copy", 12) + "复制"; $("#drDown").innerHTML = ic("down", 12) + ".json"; $("#drClose").innerHTML = ic("x", 16);
+  if (!A.cur) { $("#drCode").innerHTML = ""; return; }
+  const isTool = A.drawerTab === "tool";
+  $("#drCap").textContent = isTool ? "workflowToTool(spec) · 零胶水挂载为 Function Calling / MCP Tool" : "可导出、可复现的工作流定义";
+  $("#drCode").innerHTML = hl(compactDisplay(isTool ? A.cur.tool : A.cur.spec));
+}
+$("#btnSpec").onclick = () => openDrawer("spec");
+$("#btnTool").onclick = () => openDrawer("tool");
+$("#drClose").onclick = closeDrawer; $("#drScrim").onclick = closeDrawer;
+$("#drTabs").addEventListener("click", e => { const b = e.target.closest("button"); if (b) { A.drawerTab = b.dataset.t; renderDrawer(); } });
+const drData = () => A.drawerTab === "tool" ? A.cur.tool : A.cur.spec;
+$("#drCopy").onclick = () => A.cur && copyText(JSON.stringify(drData(), null, 2));
+$("#drDown").onclick = () => A.cur && download(A.drawerTab === "tool" ? `${A.cur.tool.name}.tool.json` : "workflow.json", JSON.stringify(drData(), null, 2));
+
+/* ───────── lightbox ───────── */
+let lbList = [], lbIdx = 0;
+function showLb() {
+  const el = lbList[lbIdx]; if (!el) return;
+  $("#lbImg").src = el.src; $("#lbCap").textContent = `${lbIdx + 1} / ${lbList.length}${el.alt ? " · " + el.alt : ""}`;
+  $("#lbPrev").style.display = $("#lbNext").style.display = lbList.length > 1 ? "" : "none";
+}
+const closeLb = () => $("#lb").classList.remove("open");
+document.addEventListener("click", e => {
+  const im = e.target.closest("img[data-lb]"); if (!im) return;
+  lbList = $$("img[data-lb]").filter((el, i, arr) => arr.findIndex(x => x.src === el.src) === i);
+  lbIdx = Math.max(0, lbList.findIndex(x => x.src === im.src)); showLb(); $("#lb").classList.add("open");
+});
+$("#lb").addEventListener("click", e => { if (e.target.id === "lb") closeLb(); });
+$("#lbX").onclick = closeLb; $("#lbX").innerHTML = ic("x", 18);
+$("#lbPrev").innerHTML = ic("arrow", 18); $("#lbNext").innerHTML = ic("arrow", 18);
+$("#lbPrev").onclick = () => { lbIdx = (lbIdx - 1 + lbList.length) % lbList.length; showLb(); };
+$("#lbNext").onclick = () => { lbIdx = (lbIdx + 1) % lbList.length; showLb(); };
+
+/* ───────── scroll stick ───────── */
+let stuck = true;
+$("#tbody").addEventListener("scroll", e => { const t = e.target; stuck = t.scrollHeight - t.scrollTop - t.clientHeight < 90; });
+function stick() { if (stuck && A.busy) { const t = $("#tbody"); t.scrollTop = t.scrollHeight; } }
+
+/* ───────── keys ───────── */
+document.addEventListener("keydown", e => {
+  const lbOpen = $("#lb").classList.contains("open");
+  if (e.key === "Escape") { if (lbOpen) closeLb(); else if (A.drawerOpen) closeDrawer(); return; }
+  if (lbOpen) { if (e.key === "ArrowLeft") $("#lbPrev").click(); if (e.key === "ArrowRight") $("#lbNext").click(); return; }
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+    e.preventDefault(); if (A.busy) return;
+    const t = e.target;
+    if (t.id === "planInput") return doPlan(t.value.trim());
+    if (t.id === "aiInput") return aiRun(false);
+    if (A.need) return needOk() ? continueNeed() : toast("请先补全缺失项");
+    if (A.cur) return doRun({});
+    if (A.mode === "plan") doPlan($("#planInput").value.trim());
+  }
+});
+
+/* ───────── boot ───────── */
+function reset() {
+  if (A.busy) A.busy.abort();
+  Object.assign(A, { cur: null, turns: [], slotVals: {}, lastRunId: null, resume: false, need: null, planFlow: null, planAssets: [], aiAssets: [], aiNote: "", drawerOpen: false });
+  R = null; document.body.classList.remove("split");
+  $("#planInput").value = ""; $("#aiInput").value = ""; renderAssetStrip("#planAssets", []); renderAssetStrip("#aiAssets", []);
+  ["#planFlow", "#dagBox", "#runFlow", "#outBox"].forEach(s => { $(s).innerHTML = ""; });
+  $("#liveTimer").textContent = ""; A.t0 = 0; setHead("", "就绪");
+  renderAll(); setMode("plan");
+}
+$("#brand").onclick = () => { if (!A.busy) reset(); };
+$("#btnNew").onclick = () => { if (!A.busy) reset(); };
+$("#seg").addEventListener("click", e => { const b = e.target.closest(".seg-btn"); if (b) setMode(b.dataset.mode); });
+$("#llmSel").addEventListener("change", e => { A.llmId = e.target.value; });
+
+(async function boot() {
+  $("#heroTitle").innerHTML = ["描述一条", "<em>流水线</em>"].map((w, i) => `<span class="w" style="--i:${i}">${w}</span>`).join(" ");
+  bindComposer("#planCard", "#planInput", "#planAssets", "planAssets", "#planAttach");
+  bindComposer("#aiCard", "#aiInput", "#aiAssets", "aiAssets", "#aiAttach");
+  renderHead(); renderDrawer();
+  try {
+    const m = await api("/api/meta");
+    if (!m.ok) throw new Error(m.message || "meta 加载失败");
+    A.meta = m; A.llmId = m.defaultLlm;
+    $("#llmSel").innerHTML = (m.llms || []).map(l => `<option value="${esc(l.id)}" ${l.id === m.defaultLlm ? "selected" : ""}>${esc(l.label)}</option>`).join("");
+    const ok = m.consulLoaded && m.hasArkKey;
+    $("#liveTxt").textContent = ok ? "ready" : (m.hasArkKey ? "no consul" : "no ARK key");
+    $("#liveDot").classList.toggle("warn", !ok);
+    $("#liveDot").title = (m.capabilities || []).map(c => c.id + " · " + (c.scenarios || []).join("/")).join("\n");
+  } catch (err) {
+    A.meta = { workflows: [], dynamicExamples: [], llms: [] };
+    $("#liveTxt").textContent = "offline"; $("#liveDot").classList.add("warn"); toast("无法加载 /api/meta：" + err.message);
+  }
+  renderPanels(); $("#planInput").focus();
+})();
+</script>
+</body>
+</html>

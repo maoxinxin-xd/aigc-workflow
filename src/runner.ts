@@ -1,0 +1,946 @@
+import { extractJsonObject, type InputAsset, type LlmMessage } from "@miragari/aigc-router";
+import { fillSlots, WorkflowCatalog, type FillSlotsResult } from "./ai-contract.js";
+import { ArtifactExtractorRegistry, PassthroughAssetStore } from "./artifact.js";
+import { planWorkflow, type PlanWorkflowOptions, type PlanWorkflowResult } from "./planner.js";
+import {
+  extractRefs,
+  interpolateTemplate,
+  parseRef,
+  resolveParsedRef,
+  resolvePinnedTemplate,
+  type RuntimeRefContext,
+} from "./refs.js";
+import { computeGraphHash, computeNodeSignatures, reconcileRunSnapshot } from "./signature.js";
+import { MemoryRunStore } from "./store.js";
+import type {
+  GenerateNode,
+  LlmNode,
+  MissingSlotPrompt,
+  NodeOutput,
+  NodeRunState,
+  SlotInputValue,
+  WorkflowAsset,
+  WorkflowEngineOptions,
+  WorkflowEvent,
+  WorkflowMediaKind,
+  WorkflowNode,
+  WorkflowOutputValue,
+  WorkflowRunSnapshot,
+  WorkflowRunStatus,
+  WorkflowSpec,
+} from "./types.js";
+import { resolveSlotInputs, validateWorkflowSpec, type ValidatedGraph } from "./validator.js";
+
+export interface RunWorkflowOptions {
+  slots?: Record<string, SlotInputValue | undefined>;
+  /** 可选指定本次运行的 runId（默认自动生成 UUID） */
+  runId?: string;
+  /** 从历史快照或历史 runId 增量恢复（签名相同的已成功节点直接跳过） */
+  resumeFrom?: string | WorkflowRunSnapshot;
+  /** 仅运行指定节点（及其未缓存的上游祖先），非常适合单步调试 */
+  onlyNodeId?: string;
+  /** 显式确认可重跑之前处于 unknown / submissionUncertain 状态的节点 ID（默认严格拒绝防双扣） */
+  acknowledgeUnknownNodeIds?: string[];
+  /** 最大并行节点数（默认沿用引擎配置） */
+  maxConcurrency?: number;
+  signal?: AbortSignal;
+  onEvent?: (event: WorkflowEvent) => void;
+}
+
+export type RunWorkflowResult =
+  | {
+      status: "succeeded" | "failed" | "unknown" | "paused";
+      snapshot: WorkflowRunSnapshot;
+    }
+  | {
+      status: "need_input";
+      missing: MissingSlotPrompt[];
+      errors: string[];
+    };
+
+export interface RunByIntentOptions {
+  intent: string;
+  assets?: WorkflowAsset[];
+  existingSlots?: Record<string, SlotInputValue | undefined>;
+  resumeFrom?: string | WorkflowRunSnapshot;
+  acknowledgeUnknownNodeIds?: string[];
+  maxConcurrency?: number;
+  signal?: AbortSignal;
+  onEvent?: (event: WorkflowEvent) => void;
+}
+
+export type RunByIntentResult =
+  | { status: "need_input"; fillResult: Extract<FillSlotsResult, { status: "need_input" }> }
+  | { status: "failed"; message: string; issues?: string[]; snapshot?: WorkflowRunSnapshot }
+  | { status: "succeeded" | "unknown" | "paused"; snapshot: WorkflowRunSnapshot; fillSummary: string };
+
+const MEDIA_KIND_LABELS: Record<WorkflowMediaKind, string> = {
+  image: "图片",
+  video: "视频",
+  audio: "音频",
+  model3d: "3D 模型",
+};
+
+function toRouterAssetKind(kind: WorkflowMediaKind): "image" | "video" | "audio" {
+  if (kind === "video") return "video";
+  if (kind === "audio") return "audio";
+  return "image";
+}
+
+function makeRunId(): string {
+  return crypto.randomUUID();
+}
+
+function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const name = (err as { name?: string }).name;
+  return name === "AbortError";
+}
+
+function messageOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * 将快照里某个已成功运行的 generate 节点固化为确定性 pinned 节点（0 LLM 成本重跑）。
+ * 仅复制 spec 返回新对象，不修改原 spec。
+ */
+export function pinNodeFromSnapshot(
+  spec: WorkflowSpec,
+  snapshot: WorkflowRunSnapshot,
+  nodeId: string,
+): WorkflowSpec {
+  const next = structuredClone(spec);
+  const node = next.nodes.find((n) => n.id === nodeId);
+  if (!node || node.type !== "generate") {
+    throw new Error(`节点「${nodeId}」不是 generate 节点，无法 pin`);
+  }
+  const state = snapshot.nodes[nodeId];
+  if (!state || state.status !== "succeeded" || !state.address || !state.compiledInput) {
+    throw new Error(`快照中节点「${nodeId}」缺少已成功编译的 address / compiledInput，无法 pin`);
+  }
+  node.pinned = {
+    address: state.address,
+    inputTemplate: structuredClone(state.compiledInput),
+  };
+  return next;
+}
+
+export interface AigcWorkflowEngine {
+  readonly catalog: WorkflowCatalog;
+  readonly extractors: ArtifactExtractorRegistry;
+  plan(opts: Omit<PlanWorkflowOptions, "llm" | "capabilityCatalog"> & Partial<Pick<PlanWorkflowOptions, "llm" | "capabilityCatalog">>): Promise<PlanWorkflowResult>;
+  fillSlots(
+    specOrId: WorkflowSpec | string,
+    opts: { intent: string; assets?: WorkflowAsset[]; existingSlots?: Record<string, SlotInputValue | undefined>; signal?: AbortSignal; onEvent?: (e: WorkflowEvent) => void },
+  ): Promise<FillSlotsResult>;
+  run(specOrId: WorkflowSpec | string, opts?: RunWorkflowOptions): Promise<RunWorkflowResult>;
+  runByIntent(specOrId: WorkflowSpec | string, opts: RunByIntentOptions): Promise<RunByIntentResult>;
+  getRun(runId: string): Promise<WorkflowRunSnapshot | undefined>;
+  listRuns(workflowId?: string): Promise<WorkflowRunSnapshot[]>;
+}
+
+export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWorkflowEngine {
+  const catalog = new WorkflowCatalog(engineOpts.workflows);
+  const runStore = engineOpts.runStore ?? new MemoryRunStore();
+  const assetStore = engineOpts.assetStore ?? new PassthroughAssetStore();
+  const extractors = new ArtifactExtractorRegistry(engineOpts.artifactExtractors);
+  const defaultMaxConcurrency = Math.max(1, engineOpts.maxConcurrency ?? 4);
+
+  const resolveSpec = (specOrId: WorkflowSpec | string): WorkflowSpec => {
+    if (typeof specOrId === "string") {
+      const found = catalog.get(specOrId);
+      if (!found) throw new Error(`未在 WorkflowCatalog 中找到工作流：「${specOrId}」`);
+      return found;
+    }
+    return specOrId;
+  };
+
+  async function executeLlmNode(
+    node: LlmNode,
+    ctx: RuntimeRefContext,
+    signal: AbortSignal,
+  ): Promise<{ output: NodeOutput; usage?: NodeRunState["llmUsage"] }> {
+    const systemInterp = interpolateTemplate(node.system, ctx);
+    const promptInterp = interpolateTemplate(node.prompt, ctx);
+    const collectedImages = [...systemInterp.collectedAssets, ...promptInterp.collectedAssets]
+      .filter((item) => item.asset.kind === "image")
+      .map((item) => ({ url: item.asset.url, label: item.asset.label ?? item.roleHint }));
+
+    const baseSystemParts: string[] = [];
+    if (systemInterp.text.trim()) baseSystemParts.push(systemInterp.text.trim());
+    if (node.mode === "json") {
+      baseSystemParts.push("你必须只返回一个严格合法的 JSON 对象，不要包含额外解释文本。");
+      if (node.outputFields?.length) {
+        const fieldDoc = node.outputFields
+          .map((f) => `- "${f.name}": ${f.description ?? "字符串值"}`)
+          .join("\n");
+        baseSystemParts.push(`返回的 JSON 对象必须包含以下字段：\n${fieldDoc}`);
+      }
+    }
+    const system = baseSystemParts.join("\n\n") || "你是专业、严谨的 AIGC 内容策划与提示词专家。";
+
+    const textFallbackPrompt =
+      collectedImages.length > 0
+        ? `${promptInterp.text}\n\n（注：参考图片语义信息：${collectedImages
+            .map((img, i) => `#${i + 1}:${img.label ?? "图片"}`)
+            .join("、")}）`
+        : promptInterp.text;
+
+    const taskMeta = {
+      kind: "llm_node" as const,
+      workflowId: ctx.spec.meta.id,
+      nodeId: node.id,
+      nodeTitle: node.title,
+      mode: node.mode,
+      ...(node.outputFields?.length
+        ? { outputFields: node.outputFields.map((f) => f.name) }
+        : {}),
+    };
+
+    const canVision =
+      typeof engineOpts.llm.completeWithImages === "function" &&
+      engineOpts.llm.supportsVision !== false;
+
+    const runCall = async (messages: LlmMessage[], firstPrompt: string) => {
+      if (collectedImages.length > 0 && messages.length === 1) {
+        if (canVision && engineOpts.llm.completeWithImages) {
+          try {
+            return await engineOpts.llm.completeWithImages({
+              system,
+              prompt: firstPrompt,
+              images: collectedImages,
+              jsonMode: node.mode === "json",
+              temperature: node.temperature,
+              maxTokens: node.maxTokens,
+              signal,
+              task: taskMeta,
+            });
+          } catch (err) {
+            if (isAbortError(err) || signal.aborted || node.requireVision) {
+              throw err;
+            }
+            // 上游 Vision 接口拒绝图片格式或拉取失败时，若非 requireVision，自动优雅降级为纯文本继续执行
+            return engineOpts.llm.complete({
+              system,
+              messages: [{ role: "user", content: textFallbackPrompt }],
+              jsonMode: node.mode === "json",
+              temperature: node.temperature,
+              maxTokens: node.maxTokens,
+              signal,
+              task: taskMeta,
+            });
+          }
+        }
+        if (node.requireVision) {
+          throw new Error(
+            `llm 节点「${node.title}」要求多模态看图（requireVision=true），但当前 LLM 未实现多模态能力`,
+          );
+        }
+      }
+      return engineOpts.llm.complete({
+        system,
+        messages,
+        jsonMode: node.mode === "json",
+        temperature: node.temperature,
+        maxTokens: node.maxTokens,
+        signal,
+        task: taskMeta,
+      });
+    };
+
+    const userPrompt =
+      collectedImages.length > 0 && !canVision
+        ? textFallbackPrompt
+        : promptInterp.text;
+
+    const messages: LlmMessage[] = [{ role: "user", content: userPrompt }];
+
+    if (node.mode === "text") {
+      const resp = await runCall(messages, userPrompt);
+      return {
+        output: { text: resp.text.trim(), assets: [], raw: resp },
+        usage: resp.usage,
+      };
+    }
+
+    // mode === "json"：解析并校验 outputFields，失败自动纠错 1 次
+    let lastError = "LLM 未返回合法 JSON 对象";
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const resp = await runCall(messages, userPrompt);
+      const extracted = extractJsonObject(resp.text);
+      if (!extracted.ok) {
+        lastError = `LLM 输出无法解析为合法 JSON 对象：${extracted.error}`;
+        messages.push(
+          { role: "assistant", content: resp.text },
+          { role: "user", content: "输出不是合法 JSON，请严格只返回一个 JSON 对象。" },
+        );
+        continue;
+      }
+      const parsed = extracted.value;
+      const missingFields = (node.outputFields ?? [])
+        .map((f) => f.name)
+        .filter((key) => parsed[key] === undefined);
+      if (missingFields.length > 0) {
+        lastError = `LLM 返回的 JSON 缺少声明字段：${missingFields.join("、")}`;
+        messages.push(
+          { role: "assistant", content: resp.text },
+          {
+            role: "user",
+            content: `你的 JSON 缺少必填字段：${missingFields.join("、")}。请补齐后重新输出完整 JSON 对象。`,
+          },
+        );
+        continue;
+      }
+      return {
+        output: {
+          text: JSON.stringify(parsed, null, 2),
+          fields: parsed,
+          assets: [],
+          raw: resp,
+        },
+        usage: resp.usage,
+      };
+    }
+
+    throw new Error(`llm 节点「${node.title}」执行失败：${lastError}`);
+  }
+
+  async function executeGenerateNode(
+    node: GenerateNode,
+    ctx: RuntimeRefContext,
+    runId: string,
+    workflowId: string,
+    signal: AbortSignal,
+    onEvent?: (event: WorkflowEvent) => void,
+  ): Promise<{
+    status: "succeeded" | "failed" | "unknown";
+    output?: NodeOutput;
+    address?: string;
+    taskId?: string;
+    compiledInput?: Record<string, unknown>;
+    routerTrace?: NodeRunState["routerTrace"];
+    error?: NodeRunState["error"];
+  }> {
+    let runResult;
+
+    if (node.pinned) {
+      const resolvedInput = resolvePinnedTemplate(node.pinned.inputTemplate, ctx) as Record<string, unknown>;
+      runResult = await engineOpts.router.replay(node.pinned.address, resolvedInput, {
+        ...(node.waitTimeoutMs ? { waitTimeoutMs: node.waitTimeoutMs } : {}),
+      });
+    } else {
+      const promptInterp = interpolateTemplate(node.prompt, ctx);
+      const reqInterp = interpolateTemplate(node.requirements, ctx);
+
+      // 汇总媒体资产：优先保留 assetBindings 中的显式 roleHint，再去重合并正文引用到的媒体
+      const assetList: InputAsset[] = [];
+      const seenKeys = new Set<string>();
+
+      const pushWorkflowAsset = (asset: WorkflowAsset, roleHint?: string): void => {
+        const key = `${asset.kind}:${asset.url}`;
+        if (seenKeys.has(key)) return;
+        seenKeys.add(key);
+        assetList.push({
+          kind: toRouterAssetKind(asset.kind),
+          url: asset.url,
+          ...(roleHint || asset.label ? { roleHint: roleHint ?? asset.label } : {}),
+          ...(asset.width ? { width: asset.width } : {}),
+          ...(asset.height ? { height: asset.height } : {}),
+          ...(asset.durationSec ? { durationSec: asset.durationSec } : {}),
+          ...(asset.mimeType ? { mimeType: asset.mimeType } : {}),
+          ...(asset.label ? { label: asset.label } : {}),
+        });
+      };
+
+      for (const binding of node.assetBindings ?? []) {
+        const refs = extractRefs(binding.source);
+        for (const r of refs) {
+          const parsed = parseRef(r);
+          if (!parsed) throw new Error(`无效的 assetBinding 引用：${binding.source}`);
+          const resolved = resolveParsedRef(parsed, ctx);
+          if (resolved.kind !== "assets") {
+            throw new Error(`assetBinding 引用 ${binding.source} 必须指向媒体资产`);
+          }
+          for (const a of resolved.assets ?? []) {
+            pushWorkflowAsset(a, binding.roleHint ?? a.label ?? resolved.sourceLabel);
+          }
+        }
+      }
+
+      for (const item of [...promptInterp.collectedAssets, ...reqInterp.collectedAssets]) {
+        pushWorkflowAsset(item.asset, item.roleHint);
+      }
+
+      const intentParts = [
+        `目标生成模态：${MEDIA_KIND_LABELS[node.outputKind]}（${node.outputKind}）`,
+        promptInterp.text.trim(),
+        reqInterp.text.trim() ? `附加要求：${reqInterp.text.trim()}` : "",
+      ].filter(Boolean);
+
+      const routeHintParts = [
+        !node.target ? `优先选择输出模态为 ${node.outputKind}（${MEDIA_KIND_LABELS[node.outputKind]}）的能力。` : "",
+        node.routeHints ?? "",
+      ].filter(Boolean);
+
+      runResult = await engineOpts.router.run({
+        intent: intentParts.join("\n"),
+        prompt: promptInterp.text.trim(),
+        ...(assetList.length ? { assets: assetList } : {}),
+        ...(node.target ? { target: node.target } : {}),
+        ...(routeHintParts.length ? { routeHints: routeHintParts.join(" ") } : {}),
+        ...(node.compileHints ? { compileHints: node.compileHints } : {}),
+        allowPromptRewrite: node.allowPromptRewrite ?? false,
+        ...(node.allowFallback !== undefined ? { allowFallback: node.allowFallback } : {}),
+        ...(node.waitTimeoutMs ? { waitTimeoutMs: node.waitTimeoutMs } : {}),
+        signal,
+        onEvent: (event) => {
+          onEvent?.({ type: "router_event", nodeId: node.id, event });
+        },
+      });
+    }
+
+    if (runResult.status === "unknown") {
+      return {
+        status: "unknown",
+        address: runResult.address,
+        taskId: runResult.taskId,
+        compiledInput: runResult.input,
+        routerTrace: runResult.trace,
+        error: {
+          code: runResult.error?.code ?? "EXECUTION_UNKNOWN",
+          message:
+            runResult.error?.message ??
+            "上游执行状态不明（可能已扣费），已熔断工作流并保留 taskId，禁止自动重提交",
+        },
+      };
+    }
+
+    if (runResult.status === "need_input") {
+      const questions = runResult.needInput?.missing.map((m) => m.question).join("；") || "缺少必要参数";
+      return {
+        status: "failed",
+        address: runResult.address,
+        routerTrace: runResult.trace,
+        error: {
+          code: "NODE_NEED_INPUT",
+          message: `节点「${node.title}」缺少必要输入：${questions}`,
+        },
+      };
+    }
+
+    if (runResult.status !== "succeeded") {
+      const errIssues =
+        runResult.error && "issues" in runResult.error && Array.isArray(runResult.error.issues)
+          ? runResult.error.issues
+          : undefined;
+      return {
+        status: "failed",
+        address: runResult.address,
+        taskId: runResult.taskId,
+        routerTrace: runResult.trace,
+        error: {
+          code: runResult.error?.code ?? "GENERATE_FAILED",
+          message: runResult.error?.message ?? `节点「${node.title}」生成失败`,
+          ...(errIssues ? { issues: errIssues } : {}),
+        },
+      };
+    }
+
+    const capId = runResult.address?.split("#")[0];
+    const extracted = extractors.extract(runResult.task?.result, node.outputKind, capId);
+    const persisted: WorkflowAsset[] = [];
+    for (let i = 0; i < extracted.length; i++) {
+      const stored = await assetStore.persist(extracted[i], {
+        runId,
+        workflowId,
+        nodeId: node.id,
+        index: i,
+      });
+      persisted.push(stored);
+    }
+
+    return {
+      status: "succeeded",
+      address: runResult.address,
+      taskId: runResult.taskId,
+      compiledInput: runResult.input,
+      routerTrace: runResult.trace,
+      output: {
+        assets: persisted,
+        raw: runResult.task?.result,
+      },
+    };
+  }
+
+  async function runWorkflow(
+    specOrId: WorkflowSpec | string,
+    opts: RunWorkflowOptions = {},
+  ): Promise<RunWorkflowResult> {
+    const spec = resolveSpec(specOrId);
+    const validation = validateWorkflowSpec(spec);
+    if (!validation.valid || !validation.graph) {
+      throw new Error(`工作流静态校验失败：\n- ${validation.issues.join("\n- ")}`);
+    }
+    const graph: ValidatedGraph = validation.graph;
+
+    const slotRes = resolveSlotInputs(spec, opts.slots ?? {});
+    if (!slotRes.valid) {
+      return {
+        status: "need_input",
+        missing: slotRes.missing,
+        errors: slotRes.errors,
+      };
+    }
+
+    const resolvedSlots = slotRes.resolved;
+    opts.onEvent?.({ type: "slots_resolved", slots: resolvedSlots });
+
+    const previousSnapshot =
+      typeof opts.resumeFrom === "string"
+        ? await runStore.getRun(opts.resumeFrom)
+        : opts.resumeFrom;
+
+    const signatures = computeNodeSignatures(spec, resolvedSlots);
+    const reconciled = reconcileRunSnapshot(spec, resolvedSlots, previousSnapshot);
+    const ackUnknown = new Set(opts.acknowledgeUnknownNodeIds ?? []);
+
+    // 安全红线：如果存在未确认的 unknown / submissionUncertain 节点，绝不静默重跑！
+    for (const [nodeId, prevState] of Object.entries(reconciled)) {
+      if ((prevState.status === "unknown" || prevState.submissionUncertain) && !ackUnknown.has(nodeId)) {
+        const now = Date.now();
+        const blockedSnapshot: WorkflowRunSnapshot = {
+          runId: opts.runId ?? previousSnapshot?.runId ?? makeRunId(),
+          workflowId: spec.meta.id,
+          workflowVersion: spec.meta.version,
+          graphHash: computeGraphHash(spec),
+          status: "unknown",
+          resolvedSlots,
+          nodes: reconciled,
+          outputs: {},
+          createdAt: previousSnapshot?.createdAt ?? now,
+          updatedAt: now,
+          error: {
+            code: "UNKNOWN_SUBMISSION_GUARD",
+            nodeId,
+            message: `节点「${nodeId}」上一次提交结果不明（taskId=${prevState.taskId ?? "unknown"}），为防止重复扣费已拦截自动重试。请核实上游状态后再决定是否传 acknowledgeUnknownNodeIds 放行。`,
+          },
+        };
+        await runStore.saveRun(blockedSnapshot);
+        opts.onEvent?.({ type: "run_done", snapshot: blockedSnapshot });
+        return { status: "unknown", snapshot: blockedSnapshot };
+      }
+      if (ackUnknown.has(nodeId) && (prevState.status === "unknown" || prevState.submissionUncertain)) {
+        delete reconciled[nodeId];
+      }
+    }
+
+    // 确定本次要执行的节点子集（支持 onlyNodeId 单步调试）
+    let targetSet: Set<string>;
+    if (opts.onlyNodeId) {
+      if (!graph.nodes.has(opts.onlyNodeId)) {
+        throw new Error(`onlyNodeId 指向的节点不存在：「${opts.onlyNodeId}」`);
+      }
+      targetSet = new Set([opts.onlyNodeId, ...(graph.ancestors.get(opts.onlyNodeId) ?? [])]);
+    } else {
+      targetSet = new Set(graph.order);
+    }
+
+    const now = Date.now();
+    const runId = opts.runId ?? makeRunId();
+    const snapshot: WorkflowRunSnapshot = {
+      runId,
+      workflowId: spec.meta.id,
+      workflowVersion: spec.meta.version,
+      graphHash: computeGraphHash(spec),
+      status: "running",
+      resolvedSlots,
+      nodes: {},
+      outputs: {},
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const nodeOutputs = new Map<string, NodeOutput>();
+    const constantsByName = new Map((spec.constants ?? []).map((c) => [c.name, c]));
+
+    // 初始化各节点状态与缓存复用
+    for (const nodeId of graph.order) {
+      const node = graph.nodes.get(nodeId)!;
+      const sig = signatures[nodeId] ?? "";
+      const prev = reconciled[nodeId];
+
+      if (!targetSet.has(nodeId)) {
+        snapshot.nodes[nodeId] = prev ?? {
+          nodeId,
+          type: node.type,
+          signature: sig,
+          status: "skipped",
+        };
+        continue;
+      }
+
+      if (prev && prev.status === "succeeded" && nodeId !== opts.onlyNodeId) {
+        snapshot.nodes[nodeId] = { ...prev, cached: true };
+        if (prev.output) nodeOutputs.set(nodeId, prev.output);
+        opts.onEvent?.({ type: "node_cached", nodeId, signature: sig });
+      } else {
+        snapshot.nodes[nodeId] = {
+          nodeId,
+          type: node.type,
+          signature: sig,
+          status: "queued",
+        };
+      }
+    }
+
+    const persist = async (): Promise<void> => {
+      snapshot.updatedAt = Date.now();
+      await runStore.saveRun(snapshot);
+    };
+
+    opts.onEvent?.({ type: "run_start", runId, workflowId: spec.meta.id, order: graph.order });
+    await persist();
+
+    const internalAbort = new AbortController();
+    const onExternalAbort = () => internalAbort.abort(opts.signal?.reason ?? new Error("工作流已取消"));
+    if (opts.signal?.aborted) {
+      onExternalAbort();
+    } else {
+      opts.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    const ctx: RuntimeRefContext = {
+      spec,
+      resolvedSlots,
+      constantsByName,
+      nodeOutputs,
+      nodesById: graph.nodes,
+    };
+
+    const maxConc = Math.max(1, opts.maxConcurrency ?? defaultMaxConcurrency);
+    const inFlight = new Set<Promise<void>>();
+    let haltStatus: WorkflowRunStatus | null = null;
+    let haltError: WorkflowRunSnapshot["error"] | undefined;
+
+    const markEndOutputs = (): void => {
+      for (const outDef of spec.outputs) {
+        const refs = extractRefs(outDef.source);
+        const parsed = refs[0] ? parseRef(refs[0]) : null;
+        if (!parsed) continue;
+        try {
+          const val = resolveParsedRef(parsed, ctx);
+          const item: WorkflowOutputValue = {
+            name: outDef.name,
+            kind: outDef.kind,
+            ...(outDef.description ? { description: outDef.description } : {}),
+            ...(val.kind === "text" ? { text: val.text } : {}),
+            ...(val.kind === "assets" && val.assets?.length
+              ? { asset: val.assets[0], assets: val.assets }
+              : {}),
+          };
+          snapshot.outputs[outDef.name] = item;
+        } catch {
+          // onlyNodeId 模式下部分下游尚未运行，忽略未生成的 output
+        }
+      }
+    };
+
+    const runNode = async (node: WorkflowNode): Promise<void> => {
+      const t0 = Date.now();
+      const state = snapshot.nodes[node.id];
+      state.status = "running";
+      state.startedAt = t0;
+      const title = "title" in node ? node.title : node.id;
+      opts.onEvent?.({ type: "node_start", nodeId: node.id, nodeType: node.type, title });
+      await persist();
+
+      try {
+        if (internalAbort.signal.aborted) {
+          state.status = "paused";
+          state.finishedAt = Date.now();
+          state.durationMs = state.finishedAt - t0;
+          await persist();
+          return;
+        }
+
+        if (node.type === "start") {
+          const allSlotAssets = Object.values(resolvedSlots).flatMap((s) => s.assets ?? []);
+          const startOut: NodeOutput = { assets: allSlotAssets };
+          nodeOutputs.set(node.id, startOut);
+          state.output = startOut;
+          state.status = "succeeded";
+          state.finishedAt = Date.now();
+          state.durationMs = state.finishedAt - t0;
+          opts.onEvent?.({ type: "node_done", nodeId: node.id, state: structuredClone(state) });
+          await persist();
+          return;
+        }
+
+        if (node.type === "end") {
+          markEndOutputs();
+          const allOutAssets = Object.values(snapshot.outputs).flatMap((o) => o.assets ?? []);
+          const endOut: NodeOutput = { assets: allOutAssets };
+          nodeOutputs.set(node.id, endOut);
+          state.output = endOut;
+          state.status = "succeeded";
+          state.finishedAt = Date.now();
+          state.durationMs = state.finishedAt - t0;
+          opts.onEvent?.({ type: "node_done", nodeId: node.id, state: structuredClone(state) });
+          await persist();
+          return;
+        }
+
+        if (node.type === "llm") {
+          const res = await executeLlmNode(node, ctx, internalAbort.signal);
+          nodeOutputs.set(node.id, res.output);
+          state.output = res.output;
+          state.llmUsage = res.usage;
+          state.status = "succeeded";
+          state.finishedAt = Date.now();
+          state.durationMs = state.finishedAt - t0;
+          opts.onEvent?.({
+            type: "llm_node_done",
+            nodeId: node.id,
+            usage: res.usage,
+            fields: res.output.fields ? Object.keys(res.output.fields) : undefined,
+          });
+          opts.onEvent?.({ type: "node_done", nodeId: node.id, state: structuredClone(state) });
+          await persist();
+          return;
+        }
+
+        // generate node -> aigc-router
+        const genRes = await executeGenerateNode(
+          node,
+          ctx,
+          runId,
+          spec.meta.id,
+          internalAbort.signal,
+          opts.onEvent,
+        );
+        state.address = genRes.address;
+        state.taskId = genRes.taskId;
+        state.compiledInput = genRes.compiledInput;
+        state.routerTrace = genRes.routerTrace;
+        state.finishedAt = Date.now();
+        state.durationMs = state.finishedAt - t0;
+
+        if (genRes.status === "succeeded" && genRes.output) {
+          nodeOutputs.set(node.id, genRes.output);
+          state.output = genRes.output;
+          state.status = "succeeded";
+          opts.onEvent?.({ type: "node_done", nodeId: node.id, state: structuredClone(state) });
+          await persist();
+          return;
+        }
+
+        if (genRes.status === "unknown") {
+          state.status = "unknown";
+          state.submissionUncertain = true;
+          state.error = genRes.error;
+          haltStatus = "unknown";
+          haltError = {
+            code: genRes.error?.code ?? "EXECUTION_UNKNOWN",
+            message: genRes.error?.message ?? `节点「${node.title}」执行状态不明`,
+            nodeId: node.id,
+          };
+          opts.onEvent?.({ type: "node_unknown", nodeId: node.id, state: structuredClone(state) });
+          internalAbort.abort(new Error("遇到 unknown 节点，触发防双扣熔断"));
+          await persist();
+          return;
+        }
+
+        state.status = "failed";
+        state.error = genRes.error;
+        if (!haltStatus) {
+          haltStatus = "failed";
+          haltError = {
+            code: genRes.error?.code ?? "NODE_FAILED",
+            message: genRes.error?.message ?? `节点「${node.title}」执行失败`,
+            nodeId: node.id,
+          };
+        }
+        opts.onEvent?.({ type: "node_failed", nodeId: node.id, state: structuredClone(state) });
+        internalAbort.abort(new Error(state.error?.message ?? "节点执行失败"));
+        await persist();
+      } catch (err) {
+        state.finishedAt = Date.now();
+        state.durationMs = state.finishedAt - t0;
+        if (isAbortError(err) || internalAbort.signal.aborted) {
+          state.status = "paused";
+          if (!haltStatus) haltStatus = "paused";
+          await persist();
+          return;
+        }
+        state.status = "failed";
+        state.error = { code: "NODE_EXCEPTION", message: messageOf(err) };
+        if (!haltStatus) {
+          haltStatus = "failed";
+          haltError = { code: "NODE_EXCEPTION", message: messageOf(err), nodeId: node.id };
+        }
+        opts.onEvent?.({ type: "node_failed", nodeId: node.id, state: structuredClone(state) });
+        internalAbort.abort(err);
+        await persist();
+      }
+    };
+
+    try {
+      // DAG 拓扑并发调度主循环
+      while (true) {
+        if (haltStatus || internalAbort.signal.aborted) {
+          if (inFlight.size > 0) await Promise.allSettled([...inFlight]);
+          break;
+        }
+
+        const readyNodes: WorkflowNode[] = [];
+        let hasPending = false;
+
+        for (const nodeId of graph.order) {
+          if (!targetSet.has(nodeId)) continue;
+          const st = snapshot.nodes[nodeId].status;
+          if (st === "queued") {
+            hasPending = true;
+            const deps = graph.incoming.get(nodeId) ?? [];
+            const depsDone = deps.every((e) => snapshot.nodes[e.from]?.status === "succeeded");
+            if (depsDone) {
+              readyNodes.push(graph.nodes.get(nodeId)!);
+            }
+          } else if (st === "running") {
+            hasPending = true;
+          }
+        }
+
+        for (const node of readyNodes) {
+          if (inFlight.size >= maxConc) break;
+          // 防止下一次循环重复调度
+          snapshot.nodes[node.id].status = "running";
+          const p = runNode(node).finally(() => {
+            inFlight.delete(p);
+          });
+          inFlight.add(p);
+        }
+
+        if (!hasPending && inFlight.size === 0) {
+          break;
+        }
+        if (inFlight.size === 0) {
+          // 无运行中任务但仍有 queued（通常因上游失败或暂停）
+          break;
+        }
+        await Promise.race([...inFlight]);
+      }
+    } finally {
+      opts.signal?.removeEventListener("abort", onExternalAbort);
+    }
+
+    // 收尾状态汇总
+    if (haltStatus) {
+      snapshot.status = haltStatus;
+      if (haltError) snapshot.error = haltError;
+    } else if (opts.signal?.aborted) {
+      snapshot.status = "paused";
+    } else {
+      snapshot.status = "succeeded";
+      if (opts.onlyNodeId) {
+        markEndOutputs();
+      }
+    }
+
+    for (const nodeId of graph.order) {
+      if (snapshot.nodes[nodeId].status === "queued" && snapshot.status !== "succeeded") {
+        snapshot.nodes[nodeId].status = snapshot.status === "paused" ? "paused" : "skipped";
+      }
+    }
+
+    snapshot.finishedAt = Date.now();
+    await persist();
+    opts.onEvent?.({ type: "run_done", snapshot: structuredClone(snapshot) });
+
+    return {
+      status: snapshot.status as "succeeded" | "failed" | "unknown" | "paused",
+      snapshot: structuredClone(snapshot),
+    };
+  }
+
+  return {
+    catalog,
+    extractors,
+
+    async plan(opts) {
+      return planWorkflow({
+        ...opts,
+        llm: opts.llm ?? engineOpts.llm,
+        capabilityCatalog: opts.capabilityCatalog ?? engineOpts.router.catalog,
+      });
+    },
+
+    async fillSlots(specOrId, opts) {
+      const spec = resolveSpec(specOrId);
+      return fillSlots({
+        spec,
+        llm: engineOpts.llm,
+        intent: opts.intent,
+        assets: opts.assets,
+        existingSlots: opts.existingSlots,
+        signal: opts.signal,
+        onEvent: opts.onEvent,
+      });
+    },
+
+    run: runWorkflow,
+
+    async runByIntent(specOrId, opts): Promise<RunByIntentResult> {
+      const spec = resolveSpec(specOrId);
+      const fill = await fillSlots({
+        spec,
+        llm: engineOpts.llm,
+        intent: opts.intent,
+        assets: opts.assets,
+        existingSlots: opts.existingSlots,
+        signal: opts.signal,
+        onEvent: opts.onEvent,
+      });
+      if (fill.status === "need_input") {
+        return { status: "need_input", fillResult: fill };
+      }
+      if (fill.status === "failed") {
+        return { status: "failed", message: fill.message, issues: fill.issues };
+      }
+      const res = await runWorkflow(spec, {
+        slots: fill.slots,
+        resumeFrom: opts.resumeFrom,
+        acknowledgeUnknownNodeIds: opts.acknowledgeUnknownNodeIds,
+        maxConcurrency: opts.maxConcurrency,
+        signal: opts.signal,
+        onEvent: opts.onEvent,
+      });
+      if (res.status === "need_input") {
+        return {
+          status: "failed",
+          message: res.errors.join("；") || res.missing.map((m) => m.question).join("；"),
+        };
+      }
+      if (res.status === "failed") {
+        return {
+          status: "failed",
+          message: res.snapshot.error?.message ?? "工作流执行失败",
+          snapshot: res.snapshot,
+        };
+      }
+      return {
+        status: res.status,
+        snapshot: res.snapshot,
+        fillSummary: fill.summary,
+      };
+    },
+
+    async getRun(runId: string) {
+      return runStore.getRun(runId);
+    },
+
+    async listRuns(workflowId?: string) {
+      return runStore.listRuns(workflowId);
+    },
+  };
+}
