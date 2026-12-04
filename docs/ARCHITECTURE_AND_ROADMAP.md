@@ -95,6 +95,7 @@ flowchart TB
 | 统一引擎控制面 | `src/engine.ts` | `createWorkflowEngine`（内置独立外层 `Executor` + 事件缓冲总线 + `submit`/`submitByIntent`/`getTask`/`listTasks`/`waitTask`/`cancelTask`/`subscribe`/`registerWorkflow`） |
 | 动态规划器 | `src/planner.ts` | 自然语言规划 / 多轮改流 + 校验自修闭环 |
 | AI 契约 | `src/ai-contract.ts` | `WorkflowCatalog`、`workflowToTool`、`workflowToUiSchema`、`fillSlots` |
+| 分享包与跨环境兼容 | `src/bundle-core.ts`、`src/bundle.ts` | `packWorkflowBundle`、`loadWorkflowBundle`、`inspectBundleDir`、`inspectBundleDependencies`、`reconcilePinnedNodes`（`./bundle` 子入口 + `strictPin` / 自动降级） |
 | LLM 抽象 | `src/llm/*` | `BaseWorkflowLlmClient`（兼容 `aigc-router`）、程序化规则分支、OpenAI / Gemini Vision |
 | 持久化与 Demo | `src/store.ts`、`src/sqlite-store.ts`、`demo/*` | Memory / `node:sqlite` 存储 + 基于统一 `async-exec` 控制面（`/api/tasks` + 旁路 SSE）的交互演示服务 |
 
@@ -107,22 +108,11 @@ flowchart TB
 - `demo/server.ts` 已拆分为内层原子 `innerExecutor` + 常驻外层 `engine.executor`，移除旧直连 `/api/run/stream` 与 `/api/run-by-intent/stream`，全面改为 `POST /api/tasks`、`GET /api/tasks`、`GET /api/tasks/:id`、`GET /api/tasks/:id/stream`（无损回放旁路 SSE，断连不杀任务）、`POST /api/tasks/:id/cancel`、`POST /api/tasks/:id/resume`。
 - `demo/index.html` 已同步切至该任务控制面，支持真实任务中止、进度更新、`#resume` 续跑与防双扣放行。
 
-### P0 · 可打包、可分享的工作流包（`@miragari/aigc-workflow/bundle`）
+### 已完成 · 可打包、可分享的工作流包（`@miragari/aigc-workflow/bundle`）
 
-目标：让任意 `WorkflowSpec` 脱离原开发环境，打包成自包含的明文文件夹/归档包发给别人直接运行和二创。
-
-```text
-poster-maker/
-├── workflow.json     # 纯 WorkflowSpec v1（明文可读、可 Remix）
-└── assets/           # slot.presets / constants 引用的本地参考图（相对路径 "./assets/xxx.png"）
-```
-
-计划交付：
-1. **相对路径资产解析器**：`loadWorkflowBundle(dir, { assetResolver })` 自动将 `slot.presets` / `constants` 中的 `./assets/...` 解析为当前环境可读的 URL / Data URL / 自定义 `AssetStore` 地址；配套 `packWorkflowBundle()` 导出。
-2. **`pinned` 节点跨环境兼容策略**：当作者 `pin` 了某个特定 `capabilityId`（如某厂商生图模型），而目标宿主未注册该能力时，支持可配置策略：
-   - 默认自动降级（fallback）：剥离不可用的 `pinned` 配置，回退到 `aigc-router` 按语义 `prompt` 动态选型，并在运行事件中发出降级提示；
-   - 严格模式（`strictPin: true`）：加载或校验阶段直接报错并列出缺失的 `capabilityId` 清单。
-3. **包依赖摘要（`inspectBundleDependencies`）**：静态扫描工作流所需的媒体能力类型（`image`/`video`/`audio`）、`pinned` 能力列表与外部资产清单。
+- **明文可二创目录包**：`packWorkflowBundle()` 将 `WorkflowSpec` 及 `slot.presets` / `constants` 引用的 Data URL、本地文件或可选下载的远端资产按 SHA-256 去重打包到 `workflow.json + assets/`；`loadWorkflowBundle()` 自动防路径穿越，支持自定义 `assetResolver` / `assetStore` 或默认 Data URL 开箱运行。
+- **`pinned` 节点跨环境兼容策略**：支持加载期 `reconcilePinnedNodes()` 与运行期 `WorkflowEngineOptions.strictPin`——默认自动剥离目标环境缺失的 `pinned` 配置，回退到 `aigc-router` 动态选型并发出 `node_pin_fallback` 事件（同时记录在 `NodeRunState.pinFallback`）；开启 `strictPin: true` 时直接报错并列出缺失的 `capabilityId`。
+- **静态依赖扫描**：`inspectBundleDependencies(spec)`（零 `node:*` 依赖，主入口可用）与 `inspectBundleDir(dir)` 可静态扫描所需媒体模态、Vision 需求、`pinned` / `target` 能力清单及本地/远端资产完整性。
 
 ### P1 · 生产级崩溃恢复与高并发部署支持
 

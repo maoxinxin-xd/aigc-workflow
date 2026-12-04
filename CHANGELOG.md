@@ -12,6 +12,11 @@ All notable changes to `@miragari/aigc-workflow` will be documented in this file
   - Replaced legacy `/api/run/stream` and `/api/run-by-intent/stream` with the unified async task API (`POST /api/tasks`, `GET /api/tasks`, `GET /api/tasks/:id`, `GET /api/tasks/:id/stream` replay-safe side-channel SSE, `POST /api/tasks/:id/cancel`, `POST /api/tasks/:id/resume`) backed by separated inner/outer `Executor` instances.
 
 ### Added
+- **Portable shareable workflow bundles & cross-environment `pinned` compatibility (`src/bundle-core.ts`, `src/bundle.ts`, sub-export `./bundle`)**:
+  - `packWorkflowBundle()` exporting plaintext `workflow.json + assets/` with SHA-256 asset deduplication, optional `downloadRemoteAssets`, and `stripPinned`.
+  - `loadWorkflowBundle()` with path-traversal protection, pluggable `assetResolver` / `assetStore` (or zero-config Data URL fallback), and load-time `availableCapabilities` / `strictPin` checking.
+  - `inspectBundleDependencies()` (portable, zero `node:*`) and `inspectBundleDir()` scanning required media kinds, Vision usage, `pinned` / `target` capabilities, and missing local asset files.
+  - Runtime cross-environment `pinned` fallback in `src/runner.ts` (`WorkflowEngineOptions.strictPin`, default `false`): automatically falls back to `router.run()` with a `node_pin_fallback` event and `NodeRunState.pinFallback` metadata when a pinned capability is unregistered, or fails with `PINNED_CAPABILITY_MISSING` in strict mode.
 - **`x-workflow` Driver for `@miragari/async-exec` (`src/driver.ts`, sub-export `./driver`)**:
   - `createWorkflowDriver()` implementing `submit` / `poll` / `cancel` (with brief snapshot-flush wait) / `validate` / `templates` / `pollTiming` with side-channel `onEvent` streaming and orphaned `running` snapshot detection (`WORKFLOW_ORPHANED` → `unknown`).
   - `workflowToCapability()` compiling pure `WorkflowSpec` JSON into a zero-warning `CapabilityDef` with isolated `#run` (business slots only) and `#resume` (`resumeFrom` / `onlyNodeId` / `acknowledgeUnknownNodeIds`) scenarios, `unknown` → `nextAction: "ask_user"` error mapping, and `x-workflow-ui` / `x-workflow-meta` / `x-workflow-spec` extensions.

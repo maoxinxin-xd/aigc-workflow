@@ -145,6 +145,38 @@ class HybridRuleAndRpcLlm extends BaseWorkflowLlmClient {
 
 更多架构边界、三层契约关系与后续演进路线见 [docs/ARCHITECTURE_AND_ROADMAP.md](./docs/ARCHITECTURE_AND_ROADMAP.md)。
 
+## 可打包、可分享的工作流包（`@miragari/aigc-workflow/bundle`）
+
+将任意 `WorkflowSpec` 及其参考素材打包为明文可读、可二创（Remix）的自包含目录（`workflow.json + assets/`），在另一台环境开箱加载运行：
+
+```ts
+import {
+  inspectBundleDir,
+  loadWorkflowBundle,
+  packWorkflowBundle,
+} from "@miragari/aigc-workflow/bundle";
+
+// 1. 导出分享包（Data URL / 本地文件自动按 SHA-256 去重写入 assets/，重写为 "./assets/..."）
+await packWorkflowBundle(mySpec, "./poster-maker", {
+  downloadRemoteAssets: true, // 可选：把远端 http(s) 参考图一并拉取离线打包
+});
+
+// 2. 静态检查依赖（媒体模态、Vision、pinned 能力清单与缺失文件）
+const summary = await inspectBundleDir("./poster-maker");
+console.log(summary.dependencies.mediaKinds, summary.dependencies.pinnedCapabilities);
+
+// 3. 加载到目标宿主：自动解析相对资产，并兼容缺失的 pinned 能力（默认自动降级，strictPin: true 则严格报错）
+const loaded = await loadWorkflowBundle("./poster-maker", {
+  availableCapabilities: router.catalog,
+  // 可选：把本地 ./assets/... 转存到 OSS/COS；省略则默认转为 Data URL 开箱运行
+  assetResolver: async ({ relativePath, readBytes, mimeType }) =>
+    uploadToOss(relativePath, await readBytes(), mimeType),
+});
+engine.registerWorkflow(loaded.spec);
+```
+
+> 运行期同样受保护：`createWorkflowEngine({ router, llm, strictPin: false })` 遇到当前环境未注册的 `pinned` 能力时，默认自动降级回退到 `router.run()` 并发出 `node_pin_fallback` 事件；设置 `strictPin: true` 则严格失败（`PINNED_CAPABILITY_MISSING`）。
+
 ## 持久化存储（SQLite）
 
 ```ts
@@ -173,6 +205,7 @@ Demo 已全面基于外层 `async-exec` 控制面运行，暴露标准任务接�
 | --- | --- | --- |
 | `@miragari/aigc-workflow` | 统一引擎（内置外层 `async-exec` 控制面）、规划器、校验器、签名缓存、AI 契约、`x-workflow` Driver、内存存储、LLM 抽象 | Node >= 20 / 浏览器 / 沙箱（零 `node:*`） |
 | `@miragari/aigc-workflow/driver` | `createWorkflowDriver`、`workflowToCapability`、`createExecuteWorkflowCapability`、`registerWorkflowCapability`、`defaultWorkflowCapabilityId` | Node >= 20 / 浏览器 / 沙箱（零 `node:*`） |
+| `@miragari/aigc-workflow/bundle` | `packWorkflowBundle`、`loadWorkflowBundle`、`inspectBundleDir`、`inspectBundleDependencies`、`reconcilePinnedNodes` | Node >= 20 |
 | `@miragari/aigc-workflow/llm` | `BaseWorkflowLlmClient`、`createWorkflowLlmClient`、`OpenAiVisionLlm`、`GeminiVisionLlm` | Node >= 20 / 浏览器 / 沙箱 |
 | `@miragari/aigc-workflow/sqlite` | 基于内置 `node:sqlite` 的 `SqliteWorkflowStore` | Node >= 22.13 |
 

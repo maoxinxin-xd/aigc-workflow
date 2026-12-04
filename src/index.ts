@@ -58,6 +58,22 @@ export {
   PassthroughAssetStore,
 } from "./artifact.js";
 export {
+  classifyAssetUrl,
+  inspectBundleDependencies,
+  isRelativeAssetPath,
+  normalizeRelativeAssetPath,
+  reconcilePinnedNodes,
+  splitCapabilityAddress,
+  type BundleAssetRef,
+  type BundleAssetSourceKind,
+  type BundlePinnedCapabilityRef,
+  type BundleTargetRef,
+  type CapabilityAvailabilityInput,
+  type DegradedPinnedNode,
+  type ReconcilePinnedResult,
+  type WorkflowBundleDependencies,
+} from "./bundle-core.js";
+export {
   WORKFLOW_DRIVER_NAME,
   createWorkflowDriver,
   defaultWorkflowCapabilityId,

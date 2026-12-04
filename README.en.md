@@ -124,12 +124,34 @@ When mounting workflows alongside other custom `x-*` drivers inside your own out
 
 See [docs/ARCHITECTURE_AND_ROADMAP.md](./docs/ARCHITECTURE_AND_ROADMAP.md) for architecture details and the roadmap.
 
+## Portable Shareable Bundles (`@miragari/aigc-workflow/bundle`)
+
+Pack any `WorkflowSpec` and its referenced assets into a plaintext, remixable directory (`workflow.json + assets/`) and load it cleanly across environments:
+
+```ts
+import {
+  inspectBundleDir,
+  loadWorkflowBundle,
+  packWorkflowBundle,
+} from "@miragari/aigc-workflow/bundle";
+
+await packWorkflowBundle(mySpec, "./poster-maker");
+const report = await inspectBundleDir("./poster-maker");
+const loaded = await loadWorkflowBundle("./poster-maker", {
+  availableCapabilities: router.catalog, // auto-degrades missing pinned capabilities unless strictPin: true
+});
+engine.registerWorkflow(loaded.spec);
+```
+
+At runtime, `createWorkflowEngine({ router, llm, strictPin: false })` also gracefully falls back to `router.run()` with a `node_pin_fallback` event when a pinned capability is missing (or fails with `PINNED_CAPABILITY_MISSING` when `strictPin: true`).
+
 ## Entry Points
 
 | Entry | Description | Runtime |
 | --- | --- | --- |
-| `@miragari/aigc-workflow` | Unified engine (built-in outer `async-exec` control plane), planner, validator, signature cache, AI contracts, `x-workflow` driver, memory store, LLM base | Node >= 20 / Browser / Sandbox (zero `node:*`) |
+| `@miragari/aigc-workflow` | Unified engine (built-in outer `async-exec` control plane), planner, validator, signature cache, AI contracts, `x-workflow` driver, bundle dependency helpers, memory store, LLM base | Node >= 20 / Browser / Sandbox (zero `node:*`) |
 | `@miragari/aigc-workflow/driver` | `createWorkflowDriver`, `workflowToCapability`, `createExecuteWorkflowCapability`, `registerWorkflowCapability`, `defaultWorkflowCapabilityId` | Node >= 20 / Browser / Sandbox (zero `node:*`) |
+| `@miragari/aigc-workflow/bundle` | `packWorkflowBundle`, `loadWorkflowBundle`, `inspectBundleDir`, `inspectBundleDependencies`, `reconcilePinnedNodes` | Node >= 20 |
 | `@miragari/aigc-workflow/llm` | `BaseWorkflowLlmClient`, `createWorkflowLlmClient`, `OpenAiVisionLlm`, `GeminiVisionLlm` | Node >= 20 / Browser / Sandbox |
 | `@miragari/aigc-workflow/sqlite` | `SqliteWorkflowStore` powered by built-in `node:sqlite` | Node >= 22.13 |
 

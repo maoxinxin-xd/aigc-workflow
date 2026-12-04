@@ -273,6 +273,11 @@ export interface NodeRunState {
   routerTrace?: RouterTrace;
   /** 本次成功运行的已校验原生输入（便于一键 pinNode 固化为确定性节点） */
   compiledInput?: Record<string, unknown>;
+  /** 当节点原本配置了 pinned 能力，但目标环境未注册该能力并自动降级为动态路由时记录 */
+  pinFallback?: {
+    pinnedAddress: string;
+    reason: string;
+  };
   llmUsage?: LlmUsage;
   error?: NodeRunError;
   startedAt?: number;
@@ -329,6 +334,7 @@ export type WorkflowEvent =
   | { type: "slots_resolved"; slots: Record<string, ResolvedSlotValue> }
   | { type: "node_cached"; nodeId: string; signature: string }
   | { type: "node_start"; nodeId: string; nodeType: WorkflowNode["type"]; title?: string }
+  | { type: "node_pin_fallback"; nodeId: string; pinnedAddress: string; reason: string }
   | { type: "router_event"; nodeId: string; event: RouterEvent }
   | { type: "llm_node_done"; nodeId: string; usage?: LlmUsage; fields?: string[] }
   | { type: "node_done"; nodeId: string; state: NodeRunState }
@@ -390,6 +396,12 @@ export interface WorkflowEngineOptions {
    * 进程重启后若 WorkflowRunStore 中仍有 running 快照但无活跃句柄，外层 poll 立即转 unknown 防双扣拦截。
    */
   treatOrphanRunningAsUnknown?: boolean;
+  /**
+   * pinned 节点跨环境兼容策略（默认 false）：
+   * - false（默认）：当节点 pinned 的能力在当前 router.catalog 中不存在时，自动剥离 pinned 回退到 router.run 动态选型，并发出 node_pin_fallback 事件；
+   * - true（严格模式）：缺失 pinned 能力时直接失败（PINNED_CAPABILITY_MISSING），绝不静默降级。
+   */
+  strictPin?: boolean;
   /** 全局旁路实时事件回调（也可通过 engine.subscribe(taskId | runId, listener) 按任务订阅） */
   onEvent?: (
     runId: string,

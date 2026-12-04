@@ -1,6 +1,7 @@
 import { extractJsonObject, type InputAsset, type LlmMessage } from "@miragari/aigc-router";
 import { fillSlots, WorkflowCatalog, type FillSlotsResult } from "./ai-contract.js";
 import { ArtifactExtractorRegistry, PassthroughAssetStore } from "./artifact.js";
+import { splitCapabilityAddress } from "./bundle-core.js";
 import { planWorkflow, type PlanWorkflowOptions, type PlanWorkflowResult } from "./planner.js";
 import {
   extractRefs,
@@ -306,6 +307,21 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
     throw new Error(`llm 节点「${node.title}」执行失败：${lastError}`);
   }
 
+  const checkCatalogAvailability = (address: string): boolean | undefined => {
+    const cat = engineOpts.router.catalog as
+      | { resolve?: (addr: string) => unknown; get?: (id: string) => unknown }
+      | undefined;
+    if (!cat) return undefined;
+    if (typeof cat.resolve === "function") {
+      return Boolean(cat.resolve(address));
+    }
+    if (typeof cat.get === "function") {
+      const { capabilityId } = splitCapabilityAddress(address);
+      return Boolean(cat.get(capabilityId));
+    }
+    return undefined;
+  };
+
   async function executeGenerateNode(
     node: GenerateNode,
     ctx: RuntimeRefContext,
@@ -319,12 +335,51 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
     address?: string;
     taskId?: string;
     compiledInput?: Record<string, unknown>;
+    pinFallback?: NodeRunState["pinFallback"];
     routerTrace?: NodeRunState["routerTrace"];
     error?: NodeRunState["error"];
   }> {
     let runResult;
+    let pinFallback: NodeRunState["pinFallback"] | undefined;
+    let usePinned = Boolean(node.pinned);
 
     if (node.pinned) {
+      const available = checkCatalogAvailability(node.pinned.address);
+      if (available === false) {
+        const { capabilityId } = splitCapabilityAddress(node.pinned.address);
+        const reason = `当前环境未注册 pinned 能力「${node.pinned.address}」（capabilityId=${capabilityId}）`;
+        if (engineOpts.strictPin) {
+          return {
+            status: "failed",
+            address: node.pinned.address,
+            error: {
+              code: "PINNED_CAPABILITY_MISSING",
+              message: `严格 pin 模式下节点「${node.title}」执行中止：${reason}`,
+            },
+          };
+        }
+        if (!node.prompt || !node.prompt.trim()) {
+          return {
+            status: "failed",
+            address: node.pinned.address,
+            error: {
+              code: "PINNED_CAPABILITY_MISSING",
+              message: `节点「${node.title}」的 ${reason}，且缺少语义 prompt 无法自动降级`,
+            },
+          };
+        }
+        usePinned = false;
+        pinFallback = { pinnedAddress: node.pinned.address, reason };
+        onEvent?.({
+          type: "node_pin_fallback",
+          nodeId: node.id,
+          pinnedAddress: node.pinned.address,
+          reason,
+        });
+      }
+    }
+
+    if (usePinned && node.pinned) {
       const resolvedInput = resolvePinnedTemplate(node.pinned.inputTemplate, ctx) as Record<string, unknown>;
       runResult = await engineOpts.router.replay(node.pinned.address, resolvedInput, {
         ...(node.waitTimeoutMs ? { waitTimeoutMs: node.waitTimeoutMs } : {}),
@@ -372,6 +427,12 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
         pushWorkflowAsset(item.asset, item.roleHint);
       }
 
+      // 降级后如果原 node.target 同样不可用，则忽略失效 target，交给 router 按语义动态选型
+      const effectiveTarget =
+        node.target && (!pinFallback || checkCatalogAvailability(node.target) !== false)
+          ? node.target
+          : undefined;
+
       const intentParts = [
         `目标生成模态：${MEDIA_KIND_LABELS[node.outputKind]}（${node.outputKind}）`,
         promptInterp.text.trim(),
@@ -379,7 +440,7 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
       ].filter(Boolean);
 
       const routeHintParts = [
-        !node.target ? `优先选择输出模态为 ${node.outputKind}（${MEDIA_KIND_LABELS[node.outputKind]}）的能力。` : "",
+        !effectiveTarget ? `优先选择输出模态为 ${node.outputKind}（${MEDIA_KIND_LABELS[node.outputKind]}）的能力。` : "",
         node.routeHints ?? "",
       ].filter(Boolean);
 
@@ -387,7 +448,7 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
         intent: intentParts.join("\n"),
         prompt: promptInterp.text.trim(),
         ...(assetList.length ? { assets: assetList } : {}),
-        ...(node.target ? { target: node.target } : {}),
+        ...(effectiveTarget ? { target: effectiveTarget } : {}),
         ...(routeHintParts.length ? { routeHints: routeHintParts.join(" ") } : {}),
         ...(node.compileHints ? { compileHints: node.compileHints } : {}),
         allowPromptRewrite: node.allowPromptRewrite ?? false,
@@ -406,6 +467,7 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
         address: runResult.address,
         taskId: runResult.taskId,
         compiledInput: runResult.input,
+        ...(pinFallback ? { pinFallback } : {}),
         routerTrace: runResult.trace,
         error: {
           code: runResult.error?.code ?? "EXECUTION_UNKNOWN",
@@ -421,6 +483,7 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
       return {
         status: "failed",
         address: runResult.address,
+        ...(pinFallback ? { pinFallback } : {}),
         routerTrace: runResult.trace,
         error: {
           code: "NODE_NEED_INPUT",
@@ -438,6 +501,7 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
         status: "failed",
         address: runResult.address,
         taskId: runResult.taskId,
+        ...(pinFallback ? { pinFallback } : {}),
         routerTrace: runResult.trace,
         error: {
           code: runResult.error?.code ?? "GENERATE_FAILED",
@@ -465,6 +529,7 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
       address: runResult.address,
       taskId: runResult.taskId,
       compiledInput: runResult.input,
+      ...(pinFallback ? { pinFallback } : {}),
       routerTrace: runResult.trace,
       output: {
         assets: persisted,
@@ -722,6 +787,7 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
         state.address = genRes.address;
         state.taskId = genRes.taskId;
         state.compiledInput = genRes.compiledInput;
+        state.pinFallback = genRes.pinFallback;
         state.routerTrace = genRes.routerTrace;
         state.finishedAt = Date.now();
         state.durationMs = state.finishedAt - t0;

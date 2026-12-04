@@ -48,6 +48,10 @@
       "types": "./dist/src/driver.d.ts",
       "default": "./dist/src/driver.js"
     },
+    "./bundle": {
+      "types": "./dist/src/bundle.d.ts",
+      "default": "./dist/src/bundle.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
