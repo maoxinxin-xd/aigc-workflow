@@ -2,7 +2,7 @@
 
 All notable changes to `@miragari/aigc-workflow` will be documented in this file.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-04
 
 ### Changed
 - **Unified workflow execution under `@miragari/async-exec` (`src/engine.ts`, `src/runner.ts`)**:
