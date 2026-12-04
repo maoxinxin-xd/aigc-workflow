@@ -200,22 +200,31 @@ describe("engine execution, caching, unknown guard, AI contract, planner, and sq
     store.saveWorkflow(spec);
     assert.equal(store.listWorkflows().length, 1);
 
-    const engine = createWorkflowEngine({ router, llm, runStore: store, workflows: [spec] });
+    const engine = createWorkflowEngine({
+      router,
+      llm,
+      runStore: store,
+      workflows: [spec],
+      poll: { intervalMs: 15, maxIntervalMs: 30 },
+    });
     const events: WorkflowEvent[] = [];
 
-    const first = await engine.run("brand.ip-poster", {
+    const firstSub = await engine.submit("brand.ip-poster", {
       slots: { character: "preset:xiao_ming", scene: "赛博雨夜" },
       onEvent: (e) => events.push(e),
     });
+    assert.equal(firstSub.address, "wf.brand.ip-poster#run");
+    const first = await engine.waitTask(firstSub.taskId);
 
-    assert.equal(first.status, "succeeded");
+    assert.equal(first?.task.status, "succeeded");
+    assert.equal(first?.snapshot?.status, "succeeded");
     assert.equal(visionCalled, true, "llm 节点应自动调用多模态 completeWithImages");
     assert.equal(maxParallelGen, 2, "gen_a 与 gen_b 应当真正并行执行");
-    assert.equal(first.snapshot.outputs.final_poster?.asset?.url, "https://cdn.example/out-3.png");
+    assert.equal(first?.snapshot?.outputs.final_poster?.asset?.url, "https://cdn.example/out-3.png");
     assert.ok(events.some((e) => e.type === "router_event" && e.nodeId === "gen_a"));
 
     // 从 SQLite 持久化里能完整读回
-    const saved = await engine.getRun(first.snapshot.runId);
+    const saved = await engine.getRun(first!.snapshot!.runId);
     assert.equal(saved?.status, "succeeded");
 
     // 修改 gen_merge 的 prompt 后增量重跑：director / gen_a / gen_b 应全部命中缓存不重跑！
@@ -225,14 +234,17 @@ describe("engine execution, caching, unknown guard, AI contract, planner, and sq
     if (mergeNode.type === "generate") mergeNode.prompt += "，增加暖色光晕";
 
     const cachedEvents: string[] = [];
-    const second = await engine.run(editedSpec, {
+    const secondSub = await engine.submit(editedSpec, {
       slots: { character: "preset:xiao_ming", scene: "赛博雨夜" },
-      resumeFrom: first.snapshot.runId,
+      resumeFrom: first!.snapshot!.runId,
       onEvent: (e) => {
         if (e.type === "node_cached") cachedEvents.push(e.nodeId);
       },
     });
-    assert.equal(second.status, "succeeded");
+    assert.equal(secondSub.address, "wf.execute#resume");
+    const second = await engine.waitTask(secondSub.taskId);
+    assert.equal(second?.task.status, "succeeded");
+    assert.equal(second?.snapshot?.status, "succeeded");
     assert.equal(executedPrompts.length, 1, "只应重跑被改动的 gen_merge 节点");
     assert.ok(cachedEvents.includes("director"));
     assert.ok(cachedEvents.includes("gen_a"));
@@ -258,15 +270,24 @@ describe("engine execution, caching, unknown guard, AI contract, planner, and sq
         };
       },
     });
-    const pinnedSpec = pinNodeFromSnapshot(spec, first.snapshot, "gen_merge");
-    const pinnedEngine = createWorkflowEngine({ router: pinnedRouter, llm, runStore: store });
-    const third = await pinnedEngine.run(pinnedSpec, {
-      slots: { character: "preset:xiao_ming", scene: "赛博雨夜" },
-      resumeFrom: first.snapshot,
+    const pinnedSpec = pinNodeFromSnapshot(spec, first!.snapshot!, "gen_merge");
+    const pinnedEngine = createWorkflowEngine({
+      router: pinnedRouter,
+      llm,
+      runStore: store,
+      poll: { intervalMs: 15, maxIntervalMs: 30 },
     });
-    assert.equal(third.status, "succeeded");
+    const thirdSub = await pinnedEngine.submit(pinnedSpec, {
+      slots: { character: "preset:xiao_ming", scene: "赛博雨夜" },
+      resumeFrom: first!.snapshot!,
+    });
+    const third = await pinnedEngine.waitTask(thirdSub.taskId);
+    assert.equal(third?.task.status, "succeeded");
+    assert.equal(third?.snapshot?.status, "succeeded");
     assert.equal(replayCalledWith, "image.seedream-5-5#generate:2K");
-    assert.equal(third.snapshot.outputs.final_poster?.asset?.url, "https://cdn.example/pinned.png");
+    assert.equal(third?.snapshot?.outputs.final_poster?.asset?.url, "https://cdn.example/pinned.png");
+    pinnedEngine.stop();
+    engine.stop();
     store.close();
   });
 
@@ -287,24 +308,37 @@ describe("engine execution, caching, unknown guard, AI contract, planner, and sq
       },
     });
 
-    const engine = createWorkflowEngine({ router, llm, workflows: [spec] });
-    const r1 = await engine.run("brand.ip-poster", {
+    const engine = createWorkflowEngine({
+      router,
+      llm,
+      workflows: [spec],
+      poll: { intervalMs: 15, maxIntervalMs: 30 },
+    });
+    const s1 = await engine.submit("brand.ip-poster", {
       slots: { character: "preset:xiao_ming", scene: "太空" },
       maxConcurrency: 1,
     });
-    assert.equal(r1.status, "unknown");
-    assert.equal(r1.snapshot.nodes.gen_a.submissionUncertain, true);
-    assert.equal(r1.snapshot.nodes.gen_a.taskId, "task-uncertain-42");
+    const r1 = await engine.waitTask(s1.taskId);
+    assert.equal(r1?.task.status, "failed");
+    assert.equal(r1?.task.error?.nextAction, "ask_user");
+    assert.equal(r1?.snapshot?.status, "unknown");
+    assert.equal(r1?.snapshot?.nodes.gen_a.submissionUncertain, true);
+    assert.equal(r1?.snapshot?.nodes.gen_a.taskId, "task-uncertain-42");
     assert.equal(runCalls, 1);
 
     // 不带 acknowledgeUnknownNodeIds 直接 resume：必须被熔断拦住，0 次上游调用！
-    const r2 = await engine.run("brand.ip-poster", {
+    const s2 = await engine.submit("brand.ip-poster", {
       slots: { character: "preset:xiao_ming", scene: "太空" },
-      resumeFrom: r1.snapshot.runId,
+      resumeFrom: r1!.snapshot!.runId,
     });
-    assert.equal(r2.status, "unknown");
-    assert.equal(r2.snapshot.error?.code, "UNKNOWN_SUBMISSION_GUARD");
+    assert.equal(s2.address, "wf.brand.ip-poster#resume");
+    const r2 = await engine.waitTask(s2.taskId);
+    assert.equal(r2?.task.status, "failed");
+    assert.equal(r2?.task.error?.nextAction, "ask_user");
+    assert.equal(r2?.snapshot?.status, "unknown");
+    assert.equal(r2?.snapshot?.error?.code, "UNKNOWN_SUBMISSION_GUARD");
     assert.equal(runCalls, 1);
+    engine.stop();
   });
 
   it("generates AI-First Tool/UI schemas and supports fillSlots + need_input", async () => {
@@ -318,7 +352,7 @@ describe("engine execution, caching, unknown guard, AI contract, planner, and sq
     assert.equal(ui.fields[0].widget, "preset-picker");
     assert.equal(ui.fields[0].allowUpload, false);
 
-    // 只提了角色没提场景 -> 自动返回 need_input 追问 scene
+    // 只提了角色没提场景 -> 自动返回 need_input 追问 scene（0 提交、0 生图费）
     const llmMissing = createLlmClient("fill-missing", async () => ({
       slots: { character: "preset:xiao_hong" },
       summary: "已匹配预设小红，缺少场景主题",
@@ -328,9 +362,10 @@ describe("engine execution, caching, unknown guard, AI contract, planner, and sq
       llm: llmMissing,
       workflows: [spec],
     });
-    const res = await engine.runByIntent("brand.ip-poster", { intent: "帮我用小红做一张海报" });
+    const res = await engine.submitByIntent("brand.ip-poster", { intent: "帮我用小红做一张海报" });
     assert.equal(res.status, "need_input");
     assert.equal(res.fillResult.missing[0].slotName, "scene");
+    engine.stop();
   });
 
   it("self-repairs an invalid DAG produced by WorkflowPlanner on attempt 1", async () => {

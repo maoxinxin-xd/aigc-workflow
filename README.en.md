@@ -2,34 +2,37 @@
 
 > [简体中文](./README.md) · MIT License
 
-**AI-First multi-step AIGC workflow engine** — unify **one-sentence dynamic planning / iterative editing → parallel DAG execution → content-hashed node caching & resume → `unknown` double-charge guard → portable JSON sharing → Agent / MCP tool export** on top of a single portable `WorkflowSpec` JSON format.
+**AI-First multi-step AIGC workflow engine** — unify **one-sentence dynamic planning / iterative editing → unified `@miragari/async-exec` task control plane → parallel DAG execution → content-hashed node caching & resume → `unknown` double-charge guard → portable JSON sharing → Agent / MCP tool export** on top of a single portable `WorkflowSpec` JSON format.
+
+All workflow executions are unified under `@miragari/async-exec` (`x-workflow` driver):
 
 ```text
 Layer 4 · Apps / Studio / CLI / Plugins
-                 │  WorkflowSpec v1 (pure JSON, zero secrets)
-Layer 3 · Orchestration   @miragari/aigc-workflow  ◄── this package
+                 │  submit() -> taskId -> get / wait / cancel + subscribe()
+Layer 3 · Orchestration   @miragari/aigc-workflow  ◄── this package (built-in isolated outer async-exec Executor)
                  │  Each generate node = 1 aigc-router call (or 0-LLM replay)
 Layer 2 · Single-step AI  @miragari/aigc-router
                  │  Validated (capability#scenario, input)
-Layer 1 · Execution Base  @miragari/async-exec + @miragari/aigc-capabilities
+Layer 1 · Execution Base  @miragari/async-exec (inner Executor) + @miragari/aigc-capabilities
 ```
 
 ## Highlights
 
+- **Unified `async-exec` Control Plane**: `createWorkflowEngine()` embeds an isolated outer `@miragari/async-exec` `Executor` (automatically separated from the inner atomic-capability `Executor` to prevent nested concurrency deadlocks). Both saved and dynamic workflows execute via `submit()` / `submitByIntent()` → instant `taskId` & `runId` → `getTask()` / `listTasks()` / `waitTask()` / `cancelTask()` and replay-safe side-channel `subscribe()` events.
 - **Restrained 4-node DAG**: `start`, `llm` (text or typed JSON `outputFields`, optional multimodal Vision with graceful text fallback), `generate` (powered by `@miragari/aigc-router`), and `end`.
 - **Dynamic & Saved Workflows Unified**: `planWorkflow()` generates a validated `WorkflowSpec v1` JSON (with static DAG validation + auto-repair loop), and accepts `existingSpec` for conversational graph edits.
 - **AI-First Manifest Contract**:
   - `meta` (`summary`, `whenToUse`, `whenNotToUse`, `examples`), `slots` (constrained `options`, media `presets`, `allowUpload` lock, `default`), `constants` (immutable internal recipe), and named `outputs`.
-  - `workflowToTool(spec)` → standard Function Calling / MCP JSON Schema.
-  - `workflowToUiSchema(spec)` → headless slot form schema for UIs.
-  - `fillSlots()` / `runByIntent()` → natural language slot filling with structured `need_input` prompts at zero generation cost.
+  - `engine.registerWorkflow(spec)` / `workflowToCapability(spec)` → compiles pure `WorkflowSpec` JSON into dual-scenario `#run` (business slots only) and `#resume` (`resumeFrom` / `onlyNodeId` / `acknowledgeUnknownNodeIds`) `CapabilityDef`s with `x-workflow-ui` and plaintext `x-workflow-spec` passed through `executor.describe()`.
+  - `workflowToTool(spec)` / `workflowToUiSchema(spec)` → standard Function Calling / MCP JSON Schema and headless UI form schema.
+  - `fillSlots()` / `submitByIntent()` → natural language slot filling with structured `need_input` prompts at zero submission / generation cost.
   - `WorkflowCatalog` → compact catalog prompt for progressive disclosure.
 - **Production Safety**:
   - **Content-hashed node signatures**: display-only metadata (`ui`, `title`) never busts cache; editing a downstream node reuses all unchanged upstream results.
-  - **`unknown` submission guard**: if an upstream call returns `unknown`, the workflow halts immediately, preserves `taskId` and `submissionUncertain`, and blocks accidental retries unless explicitly acknowledged via `acknowledgeUnknownNodeIds`.
+  - **`unknown` submission guard**: if an upstream call returns `unknown` or an orphaned `running` snapshot is detected after restart, the workflow halts immediately with `nextAction: "ask_user"` and blocks accidental retries unless explicitly acknowledged via `acknowledgeUnknownNodeIds`.
   - **Two-level freezing**: semantic specs stay portable across model upgrades and vendors; individual nodes can also be pinned via `pinNodeFromSnapshot()` for deterministic zero-LLM `replay()`.
-  - **Dual-layer event stream**: live DAG node status plus nested `aigc-router` reasoning, compilation, and repair events.
-- **Runtime Agnostic**: main entry `.` and `./llm` have **zero `node:*` imports** (Node 20+, browsers, sandboxes); SQLite persistence lives in `@miragari/aigc-workflow/sqlite` (Node 22.13+ built-in `node:sqlite`).
+  - **Dual-layer event stream**: live DAG node status plus nested `aigc-router` reasoning, compilation, and repair events buffered for replay-safe `subscribe(taskId)`.
+- **Runtime Agnostic**: main entry `.`, `./driver`, and `./llm` have **zero `node:*` imports** (Node 20+, browsers, sandboxes); SQLite persistence lives in `@miragari/aigc-workflow/sqlite` (Node 22.13+ built-in `node:sqlite`).
 
 ## Install
 
@@ -46,7 +49,6 @@ import { createRouter } from "@miragari/aigc-router";
 import {
   createWorkflowEngine,
   openaiVisionLlm,
-  workflowToTool,
 } from "@miragari/aigc-workflow";
 
 const llm = openaiVisionLlm({
@@ -55,11 +57,12 @@ const llm = openaiVisionLlm({
   model: "qwen3.8-flash",
 });
 
-const executor = await createExecutor(
+// Inner Executor for atomic AIGC capabilities (isolated from workflow outer Executor)
+const innerExecutor = await createExecutor(
   { store: new MemoryStore(), secrets: (k) => process.env[k] },
   [seedream55],
 );
-const router = createRouter({ executor, capabilities: [seedream55], llm });
+const router = createRouter({ executor: innerExecutor, capabilities: [seedream55], llm });
 const engine = createWorkflowEngine({ router, llm });
 
 const planned = await engine.plan({
@@ -68,13 +71,26 @@ const planned = await engine.plan({
 });
 
 if (planned.status === "ready") {
-  const tool = workflowToTool(planned.spec);
-  const res = await engine.run(planned.spec, {
+  const cap = engine.registerWorkflow(planned.spec);
+  console.log("Public card:", engine.executor.describe(`${cap.id}#run`));
+
+  const { taskId, runId } = await engine.submit(planned.spec.meta.id, {
     slots: { [planned.spec.slots[0]!.name]: "A titanium mechanical watch under aurora" },
     onEvent: (ev) => console.log(ev.type),
   });
-  console.log(tool.name, res.status);
+  const done = await engine.waitTask(taskId);
+  console.log(done?.task.status, done?.snapshot?.outputs);
+
+  // Incremental resume reusing unchanged upstream nodes via #resume
+  const resumed = await engine.submit(planned.spec.meta.id, {
+    slots: { [planned.spec.slots[0]!.name]: "A titanium mechanical watch under aurora" },
+    resumeFrom: runId,
+  });
+  await engine.waitTask(resumed.taskId);
 }
+
+engine.stop();
+innerExecutor.stop();
 ```
 
 ## Custom, Non-Standard, or Programmatic LLM Clients
@@ -102,14 +118,9 @@ class ProgrammaticOrRpcClient extends BaseWorkflowLlmClient {
 
 Override `invokeWithImages(input)` to enable multimodal vision (`supportsVision` automatically becomes `true`), or use `createWorkflowLlmClient()`, `openaiVisionLlm()`, and `geminiVisionLlm()`.
 
-## Running as an `async-exec` `x-workflow` Driver
+## Advanced: Custom Outer `Executor` (`@miragari/aigc-workflow/driver`)
 
-You can mount saved or dynamic workflows onto an outer `@miragari/async-exec` Executor via `@miragari/aigc-workflow/driver` to expose a unified **`submit() -> instant taskId -> get/wait/cancel`** control plane:
-
-- `workflowToCapability(spec)` compiles pure `WorkflowSpec` JSON into a `CapabilityDef` at registration time with zero boilerplate stored in shared workflow files.
-- Clean `#run` (business slots only) vs `#resume` (`resumeFrom`, `onlyNodeId`, `acknowledgeUnknownNodeIds`) dual-scenario isolation.
-- Rich UI metadata (`x-workflow-ui`) and plaintext spec (`x-workflow-spec`) pass through `executor.describe()` via `CapabilityCard.extensions`.
-- Always use a dedicated outer `Executor` instance isolated from the inner atomic-capability `Executor` used by `aigc-router` to avoid concurrency slot deadlocks.
+When mounting workflows alongside other custom `x-*` drivers inside your own outer `@miragari/async-exec` `Executor`, use `createWorkflowDriver({ engine, onEvent })`, `workflowToCapability(spec)`, `createExecuteWorkflowCapability()`, and `registerWorkflowCapability()`. Always keep the outer `Executor` separate from the inner atomic-capability `Executor` used by `aigc-router`.
 
 See [docs/ARCHITECTURE_AND_ROADMAP.md](./docs/ARCHITECTURE_AND_ROADMAP.md) for architecture details and the roadmap.
 
@@ -117,8 +128,8 @@ See [docs/ARCHITECTURE_AND_ROADMAP.md](./docs/ARCHITECTURE_AND_ROADMAP.md) for a
 
 | Entry | Description | Runtime |
 | --- | --- | --- |
-| `@miragari/aigc-workflow` | Core engine, planner, validator, signature cache, AI contracts, `x-workflow` driver, memory store, LLM base | Node >= 20 / Browser / Sandbox (zero `node:*`) |
-| `@miragari/aigc-workflow/driver` | `createWorkflowDriver`, `workflowToCapability`, `createExecuteWorkflowCapability`, `registerWorkflowCapability` | Node >= 20 / Browser / Sandbox (zero `node:*`) |
+| `@miragari/aigc-workflow` | Unified engine (built-in outer `async-exec` control plane), planner, validator, signature cache, AI contracts, `x-workflow` driver, memory store, LLM base | Node >= 20 / Browser / Sandbox (zero `node:*`) |
+| `@miragari/aigc-workflow/driver` | `createWorkflowDriver`, `workflowToCapability`, `createExecuteWorkflowCapability`, `registerWorkflowCapability`, `defaultWorkflowCapabilityId` | Node >= 20 / Browser / Sandbox (zero `node:*`) |
 | `@miragari/aigc-workflow/llm` | `BaseWorkflowLlmClient`, `createWorkflowLlmClient`, `OpenAiVisionLlm`, `GeminiVisionLlm` | Node >= 20 / Browser / Sandbox |
 | `@miragari/aigc-workflow/sqlite` | `SqliteWorkflowStore` powered by built-in `node:sqlite` | Node >= 22.13 |
 

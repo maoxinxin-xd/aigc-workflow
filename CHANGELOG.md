@@ -4,12 +4,19 @@ All notable changes to `@miragari/aigc-workflow` will be documented in this file
 
 ## [Unreleased]
 
+### Changed
+- **Unified workflow execution under `@miragari/async-exec` (`src/engine.ts`, `src/runner.ts`)**:
+  - Consolidated `createWorkflowEngine()` onto a built-in, isolated outer `@miragari/async-exec` `Executor` mounted with the `x-workflow` driver, replacing the legacy raw blocking `engine.run()` / `engine.runByIntent()` entry points.
+  - Unified engine control-plane API: `submit()`, `submitByIntent()`, `getTask()`, `listTasks()`, `waitTask()`, `cancelTask()`, `subscribe()` (replay-safe side-channel event hub), `registerWorkflow()`, `start()`, `stop()`, and direct access to `engine.executor`.
+- **Migrated interactive Demo (`demo/server.ts`, `demo/index.html`) to `async-exec`**:
+  - Replaced legacy `/api/run/stream` and `/api/run-by-intent/stream` with the unified async task API (`POST /api/tasks`, `GET /api/tasks`, `GET /api/tasks/:id`, `GET /api/tasks/:id/stream` replay-safe side-channel SSE, `POST /api/tasks/:id/cancel`, `POST /api/tasks/:id/resume`) backed by separated inner/outer `Executor` instances.
+
 ### Added
 - **`x-workflow` Driver for `@miragari/async-exec` (`src/driver.ts`, sub-export `./driver`)**:
-  - `createWorkflowDriver()` implementing `submit` / `poll` / `cancel` / `validate` / `templates` / `pollTiming` with side-channel `onEvent` streaming and orphaned `running` snapshot detection (`WORKFLOW_ORPHANED` → `unknown`).
+  - `createWorkflowDriver()` implementing `submit` / `poll` / `cancel` (with brief snapshot-flush wait) / `validate` / `templates` / `pollTiming` with side-channel `onEvent` streaming and orphaned `running` snapshot detection (`WORKFLOW_ORPHANED` → `unknown`).
   - `workflowToCapability()` compiling pure `WorkflowSpec` JSON into a zero-warning `CapabilityDef` with isolated `#run` (business slots only) and `#resume` (`resumeFrom` / `onlyNodeId` / `acknowledgeUnknownNodeIds`) scenarios, `unknown` → `nextAction: "ask_user"` error mapping, and `x-workflow-ui` / `x-workflow-meta` / `x-workflow-spec` extensions.
-  - `createExecuteWorkflowCapability()` (`wf.execute#run` & `#resume`) for dynamic inline `WorkflowSpec` execution and `registerWorkflowCapability()` helper.
-- **Architecture & Roadmap documentation (`docs/ARCHITECTURE_AND_ROADMAP.md`)**: records the current architecture, contract boundaries, dual-Executor isolation rule, and planned P0–P3 roadmap (portable workflow bundle, demo integration, crash recovery attach, and optional canvas adapters).
+  - `createExecuteWorkflowCapability()` (`wf.execute#run` & `#resume`, with optional `onlyNodeId` & `maxConcurrency`), `defaultWorkflowCapabilityId()`, and `registerWorkflowCapability()` helper.
+- **Architecture & Roadmap documentation (`docs/ARCHITECTURE_AND_ROADMAP.md`)**: records the unified `async-exec` control-plane architecture, contract boundaries, dual-Executor isolation rule, and planned roadmap (portable workflow bundle, crash recovery attach, and optional canvas adapters).
 
 ## [0.1.0] - 2026-12-03
 

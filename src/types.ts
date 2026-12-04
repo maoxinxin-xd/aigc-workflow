@@ -4,6 +4,7 @@ import type {
   RouterEvent,
   RouterTrace,
 } from "@miragari/aigc-router";
+import type { PollTiming, Store } from "@miragari/async-exec/core";
 import type { WorkflowLlmAdapter } from "./llm/types.js";
 
 export type {
@@ -366,18 +367,35 @@ export interface WorkflowLibraryStore {
 }
 
 export interface WorkflowEngineOptions {
-  /** 用于执行 generate 节点的单步 AI 路由器 */
+  /** 用于执行 generate 节点的单步 AI 路由器（其内部 Executor 与工作流外层 Executor 隔离） */
   router: AigcRouter;
   /** 用于 llm 节点、动态规划和 AI 自动填槽的 LLM（支持任意 BaseLlmClient / LlmAdapter） */
   llm: WorkflowLlmAdapter;
   /** 可选运行快照存储（默认 MemoryRunStore） */
   runStore?: WorkflowRunStore;
+  /** 可选外层 async-exec 任务存储（默认 MemoryStore；生产可传 async-exec/sqlite 或 async-exec/pg，严禁与内层 router 的 Executor 共享同一 Store 实例） */
+  taskStore?: Store;
   /** 可选资产转存器（默认直通） */
   assetStore?: AssetStore;
   /** 按 capabilityId 注册的自定义产物提取器 */
   artifactExtractors?: Record<string, ArtifactExtractorFn>;
-  /** 默认节点并发上限（默认 4） */
+  /** 单条工作流内部默认节点并发上限（默认 4） */
   maxConcurrency?: number;
-  /** 预置注册的固化工作流列表 */
+  /** 外层 async-exec 同时在途的工作流任务上限（默认 16） */
+  outerMaxConcurrency?: number;
+  /** 外层 async-exec 轮询节奏覆盖（默认 intervalMs=200, backoff=1.25, maxIntervalMs=2000） */
+  poll?: Partial<PollTiming>;
+  /**
+   * 孤儿 running 快照处理策略（默认 true）：
+   * 进程重启后若 WorkflowRunStore 中仍有 running 快照但无活跃句柄，外层 poll 立即转 unknown 防双扣拦截。
+   */
+  treatOrphanRunningAsUnknown?: boolean;
+  /** 全局旁路实时事件回调（也可通过 engine.subscribe(taskId | runId, listener) 按任务订阅） */
+  onEvent?: (
+    runId: string,
+    event: WorkflowEvent,
+    ctx: { taskId: string; workflowId: string },
+  ) => void;
+  /** 预置注册的固化工作流列表（自动同步注册进 catalog 与外层 async-exec Executor） */
   workflows?: WorkflowSpec[];
 }

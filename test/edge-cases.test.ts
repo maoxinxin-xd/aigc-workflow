@@ -115,22 +115,28 @@ describe("edge cases: AbortSignal, onlyNodeId, Vision fallback, preset labels, a
         throw new Error("should not run generate in onlyNodeId=describe");
       }),
       llm: flakyVision,
+      poll: { intervalMs: 15, maxIntervalMs: 30 },
     });
 
-    const r1 = await engine.run(spec, { slots: { photo: "preset:cup" }, onlyNodeId: "describe" });
-    assert.equal(r1.status, "succeeded");
+    const s1 = await engine.submit(spec, { slots: { photo: "preset:cup" }, onlyNodeId: "describe" });
+    const r1 = await engine.waitTask(s1.taskId);
+    assert.equal(r1?.task.status, "succeeded");
+    assert.equal(r1?.snapshot?.status, "succeeded");
     assert.equal(textFallbackHit, true);
-    assert.equal(r1.snapshot.nodes.describe.output?.fields?.desc, "fallback-caption");
-    assert.equal(r1.snapshot.nodes.gen_1.status, "skipped");
-    assert.equal(r1.snapshot.nodes.gen_2.status, "skipped");
+    assert.equal(r1?.snapshot?.nodes.describe.output?.fields?.desc, "fallback-caption");
+    assert.equal(r1?.snapshot?.nodes.gen_1.status, "skipped");
+    assert.equal(r1?.snapshot?.nodes.gen_2.status, "skipped");
 
     // 开启 requireVision=true 时必须严格失败
     const strictSpec = structuredClone(spec);
     const descNode = strictSpec.nodes.find((n) => n.id === "describe")!;
     if (descNode.type === "llm") descNode.requireVision = true;
-    const r2 = await engine.run(strictSpec, { slots: { photo: "preset:cup" }, onlyNodeId: "describe" });
-    assert.equal(r2.status, "failed");
-    assert.ok(r2.snapshot.error?.message.includes("image format is illegal"));
+    const s2 = await engine.submit(strictSpec, { slots: { photo: "preset:cup" }, onlyNodeId: "describe" });
+    const r2 = await engine.waitTask(s2.taskId);
+    assert.equal(r2?.task.status, "failed");
+    assert.equal(r2?.snapshot?.status, "failed");
+    assert.ok(r2?.snapshot?.error?.message.includes("image format is illegal"));
+    engine.stop();
   });
 
   it("pauses cleanly on AbortSignal and allows explicit acknowledgeUnknownNodeIds retry", async () => {
@@ -142,8 +148,9 @@ describe("edge cases: AbortSignal, onlyNodeId, Vision fallback, preset labels, a
     const router = makeFakeRouter(async (req) => {
       attempt++;
       if (attempt === 1) {
-        // 模拟外部取消
+        // 模拟外部取消信号触发 cancelTask
         ac.abort(new Error("user cancelled"));
+        await new Promise((resolve) => setTimeout(resolve, 60));
         const err = new Error("Aborted");
         err.name = "AbortError";
         throw err;
@@ -177,23 +184,35 @@ describe("edge cases: AbortSignal, onlyNodeId, Vision fallback, preset labels, a
       } as RunResult;
     });
 
-    const engine = createWorkflowEngine({ router, llm });
-    const paused = await engine.run(spec, { slots: { photo: "preset:cup" }, signal: ac.signal });
-    assert.equal(paused.status, "paused");
+    const engine = createWorkflowEngine({
+      router,
+      llm,
+      poll: { intervalMs: 15, maxIntervalMs: 30 },
+    });
+    const sPaused = await engine.submit(spec, { slots: { photo: "preset:cup" } });
+    const paused = await engine.waitTask(sPaused.taskId, { signal: ac.signal });
+    assert.equal(paused?.task.status, "cancelled");
+    assert.equal(paused?.snapshot?.status, "paused");
 
     // 第 2 次运行命中 unknown
-    const unk = await engine.run(spec, { slots: { photo: "preset:cup" }, resumeFrom: paused.snapshot.runId });
-    assert.equal(unk.status, "unknown");
-    assert.equal(unk.snapshot.nodes.gen_1.submissionUncertain, true);
+    const sUnk = await engine.submit(spec, { slots: { photo: "preset:cup" }, resumeFrom: paused!.snapshot!.runId });
+    const unk = await engine.waitTask(sUnk.taskId);
+    assert.equal(unk?.task.status, "failed");
+    assert.equal(unk?.task.error?.nextAction, "ask_user");
+    assert.equal(unk?.snapshot?.status, "unknown");
+    assert.equal(unk?.snapshot?.nodes.gen_1.submissionUncertain, true);
 
     // 显式确认后允许继续完成整条流
-    const done = await engine.run(spec, {
+    const sDone = await engine.submit(spec, {
       slots: { photo: "preset:cup" },
-      resumeFrom: unk.snapshot.runId,
+      resumeFrom: unk!.snapshot!.runId,
       acknowledgeUnknownNodeIds: ["gen_1"],
     });
-    assert.equal(done.status, "succeeded");
-    assert.equal(done.snapshot.outputs.out?.asset?.url, "https://cdn.example/4.png");
+    const done = await engine.waitTask(sDone.taskId);
+    assert.equal(done?.task.status, "succeeded");
+    assert.equal(done?.snapshot?.status, "succeeded");
+    assert.equal(done?.snapshot?.outputs.out?.asset?.url, "https://cdn.example/4.png");
+    engine.stop();
   });
 
   it("renders concise WorkflowCatalog prompt for progressive disclosure", () => {

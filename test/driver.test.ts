@@ -672,4 +672,85 @@ describe("x-workflow driver & workflowToCapability compiler", () => {
     assert.equal(noResumeDef.scenarios, undefined);
     assert.deepEqual(validateMeta(noResumeDef), []);
   });
+
+  it("exposes unified async-exec control plane directly on createWorkflowEngine (submit/subscribe/cancel/listTasks)", async () => {
+    const spec = makeSampleSpec("brand.unified-engine");
+    const llm = createFakeLlm(() =>
+      JSON.stringify({ draft_prompt: "初稿", refine_prompt: "精修" }),
+    );
+    let slowMode = false;
+    const router = createFakeRouter(async (req) => {
+      if (slowMode) {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 2000);
+          req.signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            const e = new Error("Aborted");
+            e.name = "AbortError";
+            reject(e);
+          });
+        });
+      }
+      return {
+        status: "succeeded",
+        address: "image.demo#generate",
+        input: { prompt: req.prompt },
+        taskId: `inner-${Date.now()}`,
+        task: makeFakeTask("inner-u", "image.demo#generate", {
+          data: [{ url: "https://cdn.example/unified.png" }],
+        }),
+        trace: {
+          totalDurationMs: 1,
+          vaultSummary: { promptLocked: false, assets: [] },
+          compileAttempts: [],
+          executionAttempts: [],
+        },
+      };
+    });
+
+    const engine = createWorkflowEngine({
+      llm,
+      router,
+      poll: { intervalMs: 15, backoff: 1, maxIntervalMs: 30 },
+    });
+
+    // registerWorkflow 同步到 catalog 与内置外层 executor
+    const def = engine.registerWorkflow(spec);
+    assert.equal(def.id, "wf.brand.unified-engine");
+    assert.ok(engine.executor.describe("wf.brand.unified-engine#run"));
+    assert.ok(engine.executor.describe("wf.brand.unified-engine#resume"));
+    assert.ok(engine.executor.describe("wf.execute#run"));
+
+    // 1. 经内置 async-exec 提交并等待完成，事后 subscribe 仍可回放完整事件流
+    const sub1 = await engine.submit("brand.unified-engine", {
+      slots: { topic: "统一收口测试" },
+    });
+    assert.equal(sub1.address, "wf.brand.unified-engine#run");
+    const view1 = await engine.waitTask(sub1.taskId, { timeoutMs: 5000 });
+    assert.equal(view1?.task.status, "succeeded");
+    assert.equal(view1?.snapshot?.outputs.poster?.asset?.url, "https://cdn.example/unified.png");
+
+    const replayedTypes: string[] = [];
+    const unsub = engine.subscribe(sub1.taskId, (ev) => replayedTypes.push(ev.type), { replay: true });
+    unsub();
+    assert.ok(replayedTypes.includes("slots_resolved"));
+    assert.ok(replayedTypes.includes("run_start"));
+    assert.ok(replayedTypes.includes("run_done"));
+
+    // 2. 在途取消：cancelTask 返回时快照已落盘为 paused
+    slowMode = true;
+    const sub2 = await engine.submit(spec, { slots: { topic: "取消测试" } });
+    assert.equal(sub2.address, "wf.execute#run");
+    await new Promise((r) => setTimeout(r, 40));
+    const cancelled = await engine.cancelTask(sub2.taskId);
+    assert.equal(cancelled?.status, "cancelled");
+    const view2 = await engine.getTask(sub2.taskId);
+    assert.equal(view2?.snapshot?.status, "paused");
+
+    // 3. listTasks 返回外层 async-exec 任务历史
+    const listed = await engine.listTasks();
+    assert.equal(listed.items.length, 2);
+
+    engine.stop();
+  });
 });

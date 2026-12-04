@@ -1,12 +1,16 @@
 export {
   createWorkflowEngine,
-  pinNodeFromSnapshot,
   type AigcWorkflowEngine,
-  type RunByIntentOptions,
-  type RunByIntentResult,
-  type RunWorkflowOptions,
-  type RunWorkflowResult,
-} from "./runner.js";
+  type SubmitByIntentOptions,
+  type SubmitByIntentResult,
+  type SubmitWorkflowOptions,
+  type SubmitWorkflowResult,
+  type WaitWorkflowTaskOptions,
+  type WorkflowEventListener,
+  type WorkflowEventSubscribeOptions,
+  type WorkflowTaskView,
+} from "./engine.js";
+export { pinNodeFromSnapshot } from "./runner.js";
 export {
   planWorkflow,
   type PlanWorkflowOptions,
@@ -56,6 +60,7 @@ export {
 export {
   WORKFLOW_DRIVER_NAME,
   createWorkflowDriver,
+  defaultWorkflowCapabilityId,
   workflowToCapability,
   createExecuteWorkflowCapability,
   registerWorkflowCapability,
@@ -63,6 +68,7 @@ export {
   type ExecuteWorkflowCapabilityOptions,
   type WorkflowCapabilityOptions,
   type WorkflowDriverCancelExecution,
+  type WorkflowDriverEngineRef,
   type WorkflowDriverExecution,
   type WorkflowDriverOptions,
   type WorkflowDriverPollExecution,

@@ -6,19 +6,22 @@
 
 ## 一、当前形态（Current State）
 
-### 1. 整体定位与分层
+### 1. 整体定位与统一 `async-exec` 控制面
 
-`@miragari/aigc-workflow` 是 `@miragari` AI-First AIGC 栈的 **Layer 3 编排层**，现已支持两种集成姿态：
-1. **嵌入式编排 SDK**：直接调用 `createWorkflowEngine()` 的 `plan / fillSlots / run / runByIntent / getRun`。
-2. **`async-exec` 的 `x-workflow` Driver（统一异步控制面）**：将工作流作为标准异步能力挂载进外层 `@miragari/async-exec`，对外统一为 `submit() -> 立即返回 taskId -> get/wait/cancel`。
+`@miragari/aigc-workflow` 是 `@miragari` AI-First AIGC 栈的 **Layer 3 编排层**。**包本身与 Demo 均统一收口于 `@miragari/async-exec` 控制面**：
+
+- 所有工作流执行（固化工作流与动态 `WorkflowSpec`）100% 通过外层 `@miragari/async-exec` `Executor` + `x-workflow` Driver 完成，对外统一为 **`submit() -> 立即返回 taskId -> get/wait/cancel + subscribe` 旁路实时事件流**，不再暴露绕过 `async-exec` 的阻塞直调入口。
+- `createWorkflowEngine()` 内置并管理独立的外层 `Executor`（`engine.executor`），自动挂载 `x-workflow` Driver、注册动态元能力 `wf.execute` 及预置工作流，并内置事件缓冲总线（支持 `subscribe(taskId | runId, ..., { replay: true })` 无损回放）。
+- 高级宿主也可继续通过 `@miragari/aigc-workflow/driver` 将 `createWorkflowDriver` 与 `workflowToCapability` 挂载到自有外层 `Executor` 实例。
 
 ```mermaid
 flowchart TB
-  Caller["调用方 (Web / CLI / Agent / MCP / 业务后端)"]
+  Caller["调用方 (Web / CLI / Agent / MCP / 业务后端 / Demo)"]
 
-  subgraph Outer["外层控制面（可选：统一 async-exec 形态）"]
-    E1["外层 async-exec Executor\nAjv 校验 · 持久化 · 状态机 · 轮询 · 取消 · 错误目录"]
-    D_WF["x-workflow Driver (src/driver.ts)\nsubmit() -> 前置校验 + 后台启动，返 runId 作 remoteId\npoll(runId) -> 查快照算 progress 0..1 / 终态产物\ncancel(runId) -> AbortController 优雅中止"]
+  subgraph Outer["统一外层控制面（engine.executor · 内置独立 async-exec Executor）"]
+    E1["外层 async-exec Executor\nAjv 校验 · 任务持久化 · 状态机 · 轮询 · 取消 · 错误目录"]
+    D_WF["x-workflow Driver (src/driver.ts)\nsubmit() -> 前置校验 + 后台启动，返 runId 作 remoteId\npoll(runId) -> 查快照算 progress 0..1 / 终态产物\ncancel(runId) -> AbortController 优雅中止并等待快照落盘"]
+    Hub["旁路事件缓冲总线 (src/engine.ts)\nsubscribe(taskId | runId) · 断连不杀任务 · 无损回放"]
   end
 
   subgraph L3["Layer 3 · @miragari/aigc-workflow (编排内核)"]
@@ -26,7 +29,7 @@ flowchart TB
     Planner["Planner (src/planner.ts)\n动态规划 · 对话改流 · 校验自修闭环"]
     Validator["Validator (src/validator.ts)\nKahn 判环 · 祖先可达 · 引用校验 · 槽位校验"]
     Sig["Signature & Reconcile (src/signature.ts)\n内容哈希缓存 · 展示隔离 · unknown 防双扣拦截"]
-    Runner["DAG Runner (src/runner.ts)\n拓扑并发调度 · 双层事件流 · pinNodeFromSnapshot"]
+    Runner["内部 DAG 内核 (src/runner.ts)\n拓扑并发调度 · 双层事件流 · pinNodeFromSnapshot"]
     RunStore[("WorkflowRunStore\nMemory / node:sqlite / 自定义 PG·Redis")]
   end
 
@@ -39,10 +42,11 @@ flowchart TB
     Caps[("aigc-capabilities\nSeedream / Kling / Seedance / Gemini ...")]
   end
 
-  Caller -->|"统一异步任务 API"| E1
-  Caller -->|"或直接调用 SDK"| Planner
-  Caller -->|"或直接调用 SDK"| Runner
+  Caller -->|"submit / submitByIntent / getTask / waitTask / cancelTask"| E1
+  Caller -->|"subscribe(taskId) 旁路实时进度"| Hub
+  Caller -->|"plan / fillSlots"| Planner
   E1 --> D_WF --> Runner
+  D_WF --> Hub
   Planner <--> Validator
   Runner --> Validator
   Runner --> Sig
@@ -58,21 +62,22 @@ flowchart TB
 工作流分享格式采用**明文可读、可二创（Remix）**原则，不要求黑盒加密，三层契约严格单向派生：
 
 - **可分享工作流包（Source of Truth）**：纯 `WorkflowSpec` v1 JSON（零 `async-exec` 调度样板、零密钥）。
-- **Ability Schema（`CapabilityDef`）**：**运行时内存编译产物**，由 `workflowToCapability(spec)` 即时生成供 `async-exec` 注册使用，不手写、不作为分享格式落盘。
+- **Ability Schema（`CapabilityDef`）**：**运行时内存编译产物**，由 `workflowToCapability(spec)` 或 `engine.registerWorkflow(spec)` 即时生成供 `async-exec` 注册使用，不手写、不作为分享格式落盘。
 - **对外调用名片（Public Interface）**：
-  - `executor.describe()` 自动剥离 `execution / completion / policy / secrets`，只给 Agent / 调用方看干净的 `inputSchema`、`outputSchema` 与 `errors`；
+  - `engine.executor.describe()` 自动剥离 `execution / completion / policy / secrets`，只给 Agent / 调用方看干净的 `inputSchema`、`outputSchema` 与 `errors`；
   - 富 UI 表单定义（`workflowToUiSchema`）与明文 `WorkflowSpec` 挂在 `x-workflow-ui` / `x-workflow-meta` / `x-workflow-spec` 扩展字段中，经 `CapabilityCard.extensions` 无损透传。
 
 #### (2) `#run` / `#resume` 双场景隔离
 
 `workflowToCapability(spec)` 和 `createExecuteWorkflowCapability()` 通过 `async-exec` 原生 `scenarios` 严格隔离业务入参与运维恢复参数：
 
-- **`<id>#run`**：只暴露干净的业务 `slots`，Ajv 校验阶段直接拒绝 `resumeFrom` 等内部控制字段。
-- **`<id>#resume`**：额外要求 `resumeFrom`（上一次运行的 `runId` / `task.remoteId`），并开放可选 `onlyNodeId`（单步调试）与 `acknowledgeUnknownNodeIds`（防双扣人工放行）。
+- **`wf.<id>#run`**：只暴露干净的业务 `slots`，Ajv 校验阶段直接拒绝 `resumeFrom` / `onlyNodeId` / `acknowledgeUnknownNodeIds` 等内部控制字段。
+- **`wf.<id>#resume`**：额外要求 `resumeFrom`（上一次运行的 `runId` / `task.remoteId`），并开放可选 `onlyNodeId`（单步调试）与 `acknowledgeUnknownNodeIds`（防双扣人工放行）。
+- **`wf.execute#run` & `#resume`**：面向动态 `WorkflowSpec` 执行与单步调试，支持内联 `spec`、对象型 `WorkflowAsset` 槽位、可选 `onlyNodeId` 与 `maxConcurrency`，同样隔离 `resumeFrom` 与 `acknowledgeUnknownNodeIds` 至 `#resume`。
 
 #### (3) 安全与可靠性红线
 
-- **内外双 `Executor` 必须隔离**：`async-exec` 的全局 `maxConcurrency` 槽位在任务到达终态（`finish()`）前不会释放；若外层 `x-workflow` 与内层原子生图任务共用同一个 `Executor` 实例，高并发下会产生嵌套槽位死锁，因此必须使用独立实例。
+- **内外双 `Executor` 必须隔离**：`async-exec` 的全局 `maxConcurrency` 槽位在任务到达终态（`finish()`）前不会释放；若外层 `x-workflow` 与内层原子生图任务共用同一个 `Executor` 实例，高并发下会产生嵌套槽位死锁，因此 `createWorkflowEngine()` 内置独立外层 `Executor`，与 `router` 所用内层 `Executor` 天然隔离。
 - **禁止外层自动重试整条流**：`workflowToCapability` 强制 `policy.idempotent: false`、`policy.maxSubmitAttempts: 1`，局部恢复完全交由内层签名缓存与 `#resume`。
 - **`unknown` 防双扣透传**：底层或工作流进入 `unknown` 状态时，`x-workflow` 错误目录规则（`workflow-unknown-guard`）将其标注为 `nextAction: "ask_user"`、`retryable: false`。
 - **孤儿 `running` 快照保护**：默认 `treatOrphanRunningAsUnknown: true`——若进程崩溃重启后 `WorkflowRunStore` 中仍有旧 `running` 快照但当前进程无活跃句柄，外层 `poll()` 会立即将其升级为 `status: "unknown"`（`WORKFLOW_ORPHANED`），避免傻等到 `deadlineMs` 超时。
@@ -85,16 +90,22 @@ flowchart TB
 | 协议与类型 | `src/types.ts` | `WorkflowSpec` v1（`start`/`llm`/`generate`/`end`）、槽位、预设、快照、事件流类型 |
 | 静态校验 | `src/validator.ts` | Kahn 判环、祖先可达性、引用语法、`slots` / `presets` 校验 |
 | 引用与签名缓存 | `src/refs.ts`、`src/signature.ts` | 模板插值、内容哈希缓存（隔离展示字段）、快照对账 |
-| 并发 DAG 引擎 | `src/runner.ts` | 拓扑并发调度、双层事件流、`unknown` 熔断、`pinNodeFromSnapshot` |
+| 内部 DAG 内核 | `src/runner.ts` | 拓扑并发调度、双层事件流、`unknown` 熔断、`pinNodeFromSnapshot` |
+| `x-workflow` Driver | `src/driver.ts` | `createWorkflowDriver`、`workflowToCapability`、`createExecuteWorkflowCapability`、`registerWorkflowCapability`（`#run`/`#resume` 双场景） |
+| 统一引擎控制面 | `src/engine.ts` | `createWorkflowEngine`（内置独立外层 `Executor` + 事件缓冲总线 + `submit`/`submitByIntent`/`getTask`/`listTasks`/`waitTask`/`cancelTask`/`subscribe`/`registerWorkflow`） |
 | 动态规划器 | `src/planner.ts` | 自然语言规划 / 多轮改流 + 校验自修闭环 |
 | AI 契约 | `src/ai-contract.ts` | `WorkflowCatalog`、`workflowToTool`、`workflowToUiSchema`、`fillSlots` |
-| **`x-workflow` Driver** | **`src/driver.ts`** | **`createWorkflowDriver`、`workflowToCapability`、`createExecuteWorkflowCapability`、`registerWorkflowCapability`（`#run`/`#resume` 双场景）** |
 | LLM 抽象 | `src/llm/*` | `BaseWorkflowLlmClient`（兼容 `aigc-router`）、程序化规则分支、OpenAI / Gemini Vision |
-| 持久化与 Demo | `src/store.ts`、`src/sqlite-store.ts`、`demo/*` | Memory / `node:sqlite` 存储 + SSE 交互演示服务 |
+| 持久化与 Demo | `src/store.ts`、`src/sqlite-store.ts`、`demo/*` | Memory / `node:sqlite` 存储 + 基于统一 `async-exec` 控制面（`/api/tasks` + 旁路 SSE）的交互演示服务 |
 
 ---
 
 ## 二、未来演进路线（Roadmap）
+
+### 已完成 · Demo 全面切换至 `async-exec` 控制面
+
+- `demo/server.ts` 已拆分为内层原子 `innerExecutor` + 常驻外层 `engine.executor`，移除旧直连 `/api/run/stream` 与 `/api/run-by-intent/stream`，全面改为 `POST /api/tasks`、`GET /api/tasks`、`GET /api/tasks/:id`、`GET /api/tasks/:id/stream`（无损回放旁路 SSE，断连不杀任务）、`POST /api/tasks/:id/cancel`、`POST /api/tasks/:id/resume`。
+- `demo/index.html` 已同步切至该任务控制面，支持真实任务中止、进度更新、`#resume` 续跑与防双扣放行。
 
 ### P0 · 可打包、可分享的工作流包（`@miragari/aigc-workflow/bundle`）
 
@@ -113,15 +124,7 @@ poster-maker/
    - 严格模式（`strictPin: true`）：加载或校验阶段直接报错并列出缺失的 `capabilityId` 清单。
 3. **包依赖摘要（`inspectBundleDependencies`）**：静态扫描工作流所需的媒体能力类型（`image`/`video`/`audio`）、`pinned` 能力列表与外部资产清单。
 
-### P1 · Demo 接入 `x-workflow` 异步任务形态
-
-目标：在 `demo/server.ts` 中实战验证外层/内层双 `Executor` 隔离及统一任务控制面。
-
-计划交付：
-1. 新增标准异步接口：`POST /api/tasks`（立刻返回 `taskId`）、`GET /api/tasks/:id`（轮询进度与结果）、`POST /api/tasks/:id/cancel`（中止运行）、`POST /api/tasks/:id/resume`（走 `#resume` 场景增量续跑 / `onlyNodeId` / 放行 `unknown`）。
-2. 结合 `createWorkflowDriver({ onEvent })` 提供按 `runId`（`task.remoteId`）订阅的旁路 SSE 实时进度流。
-
-### P2 · 生产级崩溃恢复与高并发部署支持
+### P1 · 生产级崩溃恢复与高并发部署支持
 
 目标：补齐从单机 SDK 迈向多实例线上服务的最后几块拼图。
 
@@ -130,6 +133,6 @@ poster-maker/
 2. **分布式存储与资产转存参考实现**：补充基于 PostgreSQL / Redis 的 `WorkflowRunStore` 适配器，以及 OSS / S3 `AssetStore` 参考实现（避免大体积 Base64 产物进入快照 JSON）。
 3. **队列化 Worker 接入范式**：提供基于 BullMQ / Redis Streams 将 `WorkflowSpec` 任务分发给多 Worker + 失败按 `resumeFrom` 续跑的部署示例文档。
 
-### P3 · 可视化画布生态对接（按需）
+### P2 · 可视化画布生态对接（按需）
 
 - 复用当前已与节点签名隔离的 `WorkflowSpec.ui`（`positions` / `viewport`），按需提供与 React Flow / FlowGram 等前端画布的双向转换适配器（保持核心包零 UI 框架依赖）。

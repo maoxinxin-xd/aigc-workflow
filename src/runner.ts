@@ -31,7 +31,10 @@ import type {
 } from "./types.js";
 import { resolveSlotInputs, validateWorkflowSpec, type ValidatedGraph } from "./validator.js";
 
-export interface RunWorkflowOptions {
+/** 内部符号：供 x-workflow Driver 从 AigcWorkflowEngine 提取底层 DAG 内核，避免对外暴露绕过 async-exec 的裸跑入口 */
+export const INTERNAL_DAG_RUNNER: unique symbol = Symbol("aigc-workflow.dagRunner");
+
+export interface DagRunOptions {
   slots?: Record<string, SlotInputValue | undefined>;
   /** 可选指定本次运行的 runId（默认自动生成 UUID） */
   runId?: string;
@@ -47,7 +50,7 @@ export interface RunWorkflowOptions {
   onEvent?: (event: WorkflowEvent) => void;
 }
 
-export type RunWorkflowResult =
+export type DagRunResult =
   | {
       status: "succeeded" | "failed" | "unknown" | "paused";
       snapshot: WorkflowRunSnapshot;
@@ -57,22 +60,6 @@ export type RunWorkflowResult =
       missing: MissingSlotPrompt[];
       errors: string[];
     };
-
-export interface RunByIntentOptions {
-  intent: string;
-  assets?: WorkflowAsset[];
-  existingSlots?: Record<string, SlotInputValue | undefined>;
-  resumeFrom?: string | WorkflowRunSnapshot;
-  acknowledgeUnknownNodeIds?: string[];
-  maxConcurrency?: number;
-  signal?: AbortSignal;
-  onEvent?: (event: WorkflowEvent) => void;
-}
-
-export type RunByIntentResult =
-  | { status: "need_input"; fillResult: Extract<FillSlotsResult, { status: "need_input" }> }
-  | { status: "failed"; message: string; issues?: string[]; snapshot?: WorkflowRunSnapshot }
-  | { status: "succeeded" | "unknown" | "paused"; snapshot: WorkflowRunSnapshot; fillSummary: string };
 
 const MEDIA_KIND_LABELS: Record<WorkflowMediaKind, string> = {
   image: "图片",
@@ -126,21 +113,34 @@ export function pinNodeFromSnapshot(
   return next;
 }
 
-export interface AigcWorkflowEngine {
+/**
+ * 内部 DAG 调度执行器，仅由 `x-workflow` Driver 与 `createWorkflowEngine` 驱动。
+ * 所有对外工作流执行均统一收口至 `@miragari/async-exec`。
+ */
+export interface WorkflowDagRunner {
   readonly catalog: WorkflowCatalog;
   readonly extractors: ArtifactExtractorRegistry;
-  plan(opts: Omit<PlanWorkflowOptions, "llm" | "capabilityCatalog"> & Partial<Pick<PlanWorkflowOptions, "llm" | "capabilityCatalog">>): Promise<PlanWorkflowResult>;
+  resolveSpec(specOrId: WorkflowSpec | string): WorkflowSpec;
+  plan(
+    opts: Omit<PlanWorkflowOptions, "llm" | "capabilityCatalog"> &
+      Partial<Pick<PlanWorkflowOptions, "llm" | "capabilityCatalog">>,
+  ): Promise<PlanWorkflowResult>;
   fillSlots(
     specOrId: WorkflowSpec | string,
-    opts: { intent: string; assets?: WorkflowAsset[]; existingSlots?: Record<string, SlotInputValue | undefined>; signal?: AbortSignal; onEvent?: (e: WorkflowEvent) => void },
+    opts: {
+      intent: string;
+      assets?: WorkflowAsset[];
+      existingSlots?: Record<string, SlotInputValue | undefined>;
+      signal?: AbortSignal;
+      onEvent?: (e: WorkflowEvent) => void;
+    },
   ): Promise<FillSlotsResult>;
-  run(specOrId: WorkflowSpec | string, opts?: RunWorkflowOptions): Promise<RunWorkflowResult>;
-  runByIntent(specOrId: WorkflowSpec | string, opts: RunByIntentOptions): Promise<RunByIntentResult>;
+  runDag(specOrId: WorkflowSpec | string, opts?: DagRunOptions): Promise<DagRunResult>;
   getRun(runId: string): Promise<WorkflowRunSnapshot | undefined>;
   listRuns(workflowId?: string): Promise<WorkflowRunSnapshot[]>;
 }
 
-export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWorkflowEngine {
+export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): WorkflowDagRunner {
   const catalog = new WorkflowCatalog(engineOpts.workflows);
   const runStore = engineOpts.runStore ?? new MemoryRunStore();
   const assetStore = engineOpts.assetStore ?? new PassthroughAssetStore();
@@ -475,8 +475,8 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
 
   async function runWorkflow(
     specOrId: WorkflowSpec | string,
-    opts: RunWorkflowOptions = {},
-  ): Promise<RunWorkflowResult> {
+    opts: DagRunOptions = {},
+  ): Promise<DagRunResult> {
     const spec = resolveSpec(specOrId);
     const validation = validateWorkflowSpec(spec);
     if (!validation.valid || !validation.graph) {
@@ -866,6 +866,7 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
   return {
     catalog,
     extractors,
+    resolveSpec,
 
     async plan(opts) {
       return planWorkflow({
@@ -888,52 +889,7 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
       });
     },
 
-    run: runWorkflow,
-
-    async runByIntent(specOrId, opts): Promise<RunByIntentResult> {
-      const spec = resolveSpec(specOrId);
-      const fill = await fillSlots({
-        spec,
-        llm: engineOpts.llm,
-        intent: opts.intent,
-        assets: opts.assets,
-        existingSlots: opts.existingSlots,
-        signal: opts.signal,
-        onEvent: opts.onEvent,
-      });
-      if (fill.status === "need_input") {
-        return { status: "need_input", fillResult: fill };
-      }
-      if (fill.status === "failed") {
-        return { status: "failed", message: fill.message, issues: fill.issues };
-      }
-      const res = await runWorkflow(spec, {
-        slots: fill.slots,
-        resumeFrom: opts.resumeFrom,
-        acknowledgeUnknownNodeIds: opts.acknowledgeUnknownNodeIds,
-        maxConcurrency: opts.maxConcurrency,
-        signal: opts.signal,
-        onEvent: opts.onEvent,
-      });
-      if (res.status === "need_input") {
-        return {
-          status: "failed",
-          message: res.errors.join("；") || res.missing.map((m) => m.question).join("；"),
-        };
-      }
-      if (res.status === "failed") {
-        return {
-          status: "failed",
-          message: res.snapshot.error?.message ?? "工作流执行失败",
-          snapshot: res.snapshot,
-        };
-      }
-      return {
-        status: res.status,
-        snapshot: res.snapshot,
-        fillSummary: fill.summary,
-      };
-    },
+    runDag: runWorkflow,
 
     async getRun(runId: string) {
       return runStore.getRun(runId);

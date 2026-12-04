@@ -221,13 +221,20 @@ describe("BaseWorkflowLlmClient & programmatic/non-standard implementations", ()
       outputs: [{ name: "cap", kind: "text", source: "{{inspect.fields.caption}}" }],
     };
 
-    const engine = createWorkflowEngine({ router: makeMockRouter([]), llm: vision });
-    const res = await engine.run(spec, {
+    const engine = createWorkflowEngine({
+      router: makeMockRouter([]),
+      llm: vision,
+      poll: { intervalMs: 15, maxIntervalMs: 30 },
+    });
+    const sub = await engine.submit(spec, {
       slots: { pic: { kind: "image", url: "https://cdn.example/a.png", label: "产品白底图" } },
     });
-    assert.equal(res.status, "succeeded");
+    const res = await engine.waitTask(sub.taskId);
+    assert.equal(res?.task.status, "succeeded");
+    assert.equal(res?.snapshot?.status, "succeeded");
     assert.equal(vision.visionCalls, 1);
-    assert.equal(res.snapshot.outputs.cap?.text, "seen:产品白底图");
+    assert.equal(res?.snapshot?.outputs.cap?.text, "seen:产品白底图");
+    engine.stop();
   });
 
   it("runs plan + fillSlots + llm_node purely programmatically via input.task without any real LLM", async () => {
@@ -236,6 +243,7 @@ describe("BaseWorkflowLlmClient & programmatic/non-standard implementations", ()
     const engine = createWorkflowEngine({
       router: makeMockRouter(prompts),
       llm: prog,
+      poll: { intervalMs: 15, maxIntervalMs: 30 },
     });
 
     // 1. 纯程序动态规划
@@ -243,14 +251,18 @@ describe("BaseWorkflowLlmClient & programmatic/non-standard implementations", ()
     assert.equal(planned.status, "ready");
     assert.equal(planned.spec.meta.id, "prog.rule_poster");
 
-    // 2. 纯程序自动填槽 + 执行 DAG
-    const ran = await engine.runByIntent(planned.spec, {
+    // 2. 纯程序自动填槽 + 经 async-exec 执行 DAG
+    const submitted = await engine.submitByIntent(planned.spec, {
       intent: "给我的机械手表做一张户外海边海报",
     });
-    assert.equal(ran.status, "succeeded");
+    assert.equal(submitted.status, "submitted");
+    const ran = await engine.waitTask(submitted.taskId);
+    assert.equal(ran?.task.status, "succeeded");
+    assert.equal(ran?.snapshot?.status, "succeeded");
     assert.deepEqual(prog.seenKinds, ["plan_workflow", "fill_slots", "llm_node"]);
     assert.equal(prompts[0], "RULE_GENERATED: 商业级棚拍精修产品主视觉");
-    assert.equal(ran.snapshot.outputs.poster?.asset?.url, "https://cdn.example/prog-poster.png");
+    assert.equal(ran?.snapshot?.outputs.poster?.asset?.url, "https://cdn.example/prog-poster.png");
+    engine.stop();
   });
 
   it("supports createWorkflowLlmClient factory for quick text or multimodal adapters", async () => {

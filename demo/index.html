@@ -626,7 +626,7 @@ const A = {
   meta: null, llmId: null, mode: "plan",
   cur: null,                // { spec, uiSchema, tool, source }
   turns: [], slotVals: {}, sampleSlots: null,
-  resume: false, lastRunId: null,
+  resume: false, lastRunId: null, lastTaskId: null, lastAddress: null, activeTaskId: null, cancelling: false,
   busy: null,               // AbortController while streaming
   planAssets: [], aiAssets: [], aiSamples: [], savedIds: new Set(),
   need: null,               // { origin, missing, partial, summary, answers }
@@ -637,7 +637,10 @@ let R = null; // current run view-model
 
 /* ───────── network ───────── */
 async function sse(path, body, on, signal) {
-  const res = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal });
+  const init = body === null
+    ? { method: "GET", signal }
+    : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal };
+  const res = await fetch(path, init);
   if (!(res.headers.get("content-type") || "").includes("event-stream")) {
     let m = ""; try { const j = await res.json(); m = j.message || JSON.stringify(j); } catch { m = res.statusText; }
     throw new Error(m || "请求失败");
@@ -801,7 +804,7 @@ $("#aiQuick").addEventListener("click", e => {
 /* ───────── current workflow ───────── */
 function setCurrent(entry, source, opts = {}) {
   A.cur = { spec: clone(entry.spec), uiSchema: entry.uiSchema, tool: entry.tool, source };
-  if (!opts.keepRun) { A.lastRunId = null; A.resume = false; }
+  if (!opts.keepRun) { A.lastRunId = null; A.lastTaskId = null; A.lastAddress = null; A.resume = false; }
   initSlotVals(opts.initialSlots);
   if (opts.fillSamples) fillSamples();
   R = null; A.need = null; A.aiNote = "";
@@ -1288,14 +1291,30 @@ function setBusyUi(b) {
   $("#aiFill").disabled = b;
   const rb = $("#runBtn"); if (rb) { rb.classList.toggle("stop", b); rb.innerHTML = b ? ic("stop", 14) + "停止" : "运行" + ic("arrow", 14); }
 }
-const stopBusy = () => A.busy?.abort();
+async function stopBusy() {
+  if (A.activeTaskId) {
+    if (A.cancelling) return;
+    A.cancelling = true;
+    setHead("warn", "正在中止任务…");
+    try {
+      await api(`/api/tasks/${encodeURIComponent(A.activeTaskId)}/cancel`, {});
+    } catch (err) {
+      toast("取消任务失败：" + (err?.message || err));
+      A.busy?.abort();
+    } finally {
+      A.cancelling = false;
+    }
+    return;
+  }
+  A.busy?.abort();
+}
 $("#planGo").addEventListener("click", () => A.busy ? stopBusy() : doPlan($("#planInput").value.trim()));
 
 async function doRun(o = {}) {
   if (!A.cur || A.busy) return;
   const spec = clone(A.cur.spec), intentPath = !!o.intent;
   const body = { spec, llmId: A.llmId };
-  if ((o.forceResume || A.resume || o.ack || o.onlyNodeId) && A.lastRunId) body.resumeFromRunId = A.lastRunId;
+  if ((o.forceResume || A.resume || o.ack || o.onlyNodeId) && A.lastRunId) body.resumeFrom = A.lastRunId;
   if (o.onlyNodeId) body.onlyNodeId = o.onlyNodeId;
   if (o.ack) body.acknowledgeUnknownNodeIds = o.ack;
   if (intentPath) { body.intent = o.intent; if (o.existingSlots) body.existingSlots = o.existingSlots; if (o.assets?.length) body.assets = o.assets; }
@@ -1304,19 +1323,46 @@ async function doRun(o = {}) {
   R = newRun(spec); document.body.classList.add("split");
   if (A.planFlow && !A.planFlow.collapsed) { A.planFlow = null; renderPlanFlow(); }
   renderDag(); renderRunFlow(); $("#outBox").innerHTML = "";
-  const ctl = new AbortController(); A.busy = ctl; setBusyUi(true); renderForm(); setHead("running", "启动中"); startTimer(); renderFoot();
+  const ctl = new AbortController(); A.busy = ctl; A.activeTaskId = null; setBusyUi(true); renderForm(); setHead("running", intentPath ? "AI 填槽中" : "提交任务中"); startTimer(); renderFoot();
   try {
-    await sse(intentPath ? "/api/run-by-intent/stream" : "/api/run/stream", body, (ev, d) => onRunEvent(ev, d, intentPath ? "intent" : "run"), ctl.signal);
+    const res = await fetch("/api/tasks", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: ctl.signal,
+    });
+    const submitted = await res.json();
+    if (submitted.status === "need_input") {
+      onRunFinal(submitted, "intent");
+      return;
+    }
+    if (!submitted.ok || !submitted.taskId) {
+      throw new Error([submitted.message, ...(submitted.issues || [])].filter(Boolean).join("；") || "任务提交失败");
+    }
+    A.activeTaskId = submitted.taskId;
+    A.lastTaskId = submitted.taskId;
+    A.lastRunId = submitted.runId;
+    A.lastAddress = submitted.address;
+    R.taskId = submitted.taskId;
+    R.runId = submitted.runId;
+    R.address = submitted.address;
+    if (submitted.fillSummary) {
+      R.fill = { state: "ready", summary: submitted.fillSummary };
+      syncPre();
+    }
+    setHead("running", "任务已提交");
+    renderFoot();
+    await sse(`/api/tasks/${encodeURIComponent(submitted.taskId)}/stream`, null, (ev, d) => onRunEvent(ev, d, intentPath ? "intent" : "run"), ctl.signal);
   } catch (err) {
     if (R) {
       R.banner = err.name === "AbortError"
-        ? { kind: "warn", html: "<b>已停止</b> · 已中断连接。服务端已提交的节点不会被重复扣费，核对后可续跑。" }
+        ? { kind: "warn", html: "<b>已断开监听</b> · 已中止当前请求。" }
         : { kind: "danger", html: `<b>运行失败</b> · ${esc(err.message)}` };
       renderBanner();
     }
     setHead(err.name === "AbortError" ? "warn" : "err", err.name === "AbortError" ? "已停止" : "失败");
   } finally {
-    A.busy = null; setBusyUi(false); stopTimer();
+    A.busy = null; A.activeTaskId = null; A.cancelling = false; setBusyUi(false); stopTimer();
     if (R) Object.values(R.nodes).forEach(n => { if (n.status === "running") n.status = "queued"; });
     renderRunFlow(); renderDag(); renderForm(); renderFoot();
   }
@@ -1325,6 +1371,17 @@ function onRunEvent(ev, d, origin) {
   const N = id => R?.nodes[id];
   if (!R && ev !== "final") return;
   switch (ev) {
+    case "task_update": {
+      const t = d.task;
+      if (t) {
+        R.task = t;
+        if (t.remoteId) { R.runId = t.remoteId; A.lastRunId = t.remoteId; }
+        if (t.status === "running" && typeof t.progress === "number" && t.progress > 0) {
+          setHead("running", `运行中 · ${Math.round(t.progress * 100)}%`);
+        }
+      }
+      break;
+    }
     case "fill_slots_start": R.fill = { state: "running" }; setHead("running", "AI 填槽"); syncPre(); break;
     case "fill_slots_done": R.fill = { state: d.status, summary: d.summary }; syncPre(); break;
     case "slots_resolved": R.slots = d.slots; syncPre(); break;
@@ -1344,16 +1401,20 @@ function onRunEvent(ev, d, origin) {
   }
 }
 function onRunFinal(d, origin) {
-  const ni = d.status === "need_input" ? (d.fillResult || d) : null;
+  const valDetails = d.task?.error?.code === "VALIDATION" ? d.task?.error?.details : null;
+  const ni = d.status === "need_input"
+    ? (d.fillResult || d)
+    : (valDetails && Array.isArray(valDetails.missing) && valDetails.missing.length ? valDetails : null);
   if (ni) {
     const missing = ni.missing || [];
     R = null; renderRunFlow(); renderDag();
-    if (!missing.length) { toast((d.errors || [])[0] || "缺少必要输入"); setHead("warn", "等待补充"); return; }
-    A.need = { origin, missing, partial: ni.partialSlots || null, summary: ni.summary || (d.errors || []).join("；"), answers: {} };
+    if (!missing.length) { toast((d.errors || valDetails?.errors || [])[0] || "缺少必要输入"); setHead("warn", "等待补充"); return; }
+    A.need = { origin, missing, partial: ni.partialSlots || null, summary: ni.summary || (d.errors || valDetails?.errors || []).join("；"), answers: {} };
     setHead("warn", "等待补充"); renderNeed(); $("#needBox").scrollIntoView({ block: "nearest", behavior: "smooth" });
     return;
   }
-  const snap = d.snapshot;
+  const snap = d.snapshot, task = d.task;
+  if (task) R.task = task;
   if (snap) {
     R.snapshot = snap; R.runId = snap.runId; A.lastRunId = snap.runId; R.status = snap.status;
     for (const [id, s] of Object.entries(snap.nodes || {})) {
@@ -1366,15 +1427,26 @@ function onRunFinal(d, origin) {
     }
     R.outputs = snap.outputs || {};
     const gens = Object.values(R.nodes).filter(n => n.type === "llm" || n.type === "generate"), cc = gens.filter(n => n.cached).length;
-    if (snap.status === "unknown") {
+    if (snap.status === "unknown" || task?.error?.nextAction === "ask_user") {
       const nid = snap.error?.nodeId, tid = nid && snap.nodes?.[nid]?.taskId;
-      R.banner = { kind: "danger", html: `<b>防双扣熔断</b> · ${esc(snap.error?.message || "存在提交结果不明的节点，已拦截自动重试")}${tid ? `<br>taskId <code>${esc(tid)}</code>` : ""}<br><button class="tiny-btn danger" data-act="ack">我已核实，放行重跑</button>` };
+      R.banner = { kind: "danger", html: `<b>防双扣熔断</b> · ${esc(snap.error?.message || task?.error?.message || "存在提交结果不明的节点，已拦截自动重试")}${tid ? `<br>节点 taskId <code>${esc(tid)}</code>` : ""}<br><button class="tiny-btn danger" data-act="ack">我已核实，放行重跑</button>` };
       setHead("warn", "已熔断 · 防双扣");
-    } else if (snap.status === "failed") { R.banner = { kind: "warn", html: `<b>运行失败</b> · ${esc(snap.error?.message || d.message || "")}` }; setHead("err", "运行失败"); }
-    else if (snap.status === "succeeded") setHead("ok", gens.length && cc === gens.length ? `全部命中缓存 · ${fmtMs(Date.now() - A.t0)}` : `完成 · ${fmtMs(Date.now() - A.t0)}${cc ? ` · ${cc} 步命中缓存` : ""}`);
+    } else if (task?.status === "cancelled" || snap.status === "paused") {
+      R.banner = { kind: "warn", html: "<b>已中止</b> · 已通过 async-exec 优雅取消任务，已完成节点缓存已保留，可随时增量续跑。" };
+      setHead("warn", "已中止");
+    } else if (snap.status === "failed" || task?.status === "failed") {
+      R.banner = { kind: "warn", html: `<b>运行失败</b> · ${esc(snap.error?.message || task?.error?.message || d.message || "")}` };
+      setHead("err", "运行失败");
+    } else if (snap.status === "succeeded") {
+      setHead("ok", gens.length && cc === gens.length ? `全部命中缓存 · ${fmtMs(Date.now() - A.t0)}` : `完成 · ${fmtMs(Date.now() - A.t0)}${cc ? ` · ${cc} 步命中缓存` : ""}`);
+    }
     A.resume = false;
+  } else if (task?.status === "cancelled") {
+    R.banner = { kind: "warn", html: "<b>已中止</b> · 任务已在排队阶段通过 async-exec 取消。" };
+    setHead("warn", "已中止");
   } else {
-    R.banner = { kind: "danger", html: `<b>运行失败</b> · ${esc(d.message || "未知错误")}${(d.issues || []).length ? "<br>" + d.issues.map(esc).join("<br>") : ""}` };
+    const errMsg = task?.error?.message || d.message || "未知错误";
+    R.banner = { kind: "danger", html: `<b>运行失败</b> · ${esc(errMsg)}${(d.issues || []).length ? "<br>" + d.issues.map(esc).join("<br>") : ""}` };
     setHead("err", "失败");
   }
   renderRunFlow(); renderBanner(); renderOutputs(); renderDag();
@@ -1430,6 +1502,8 @@ function renderFoot() {
   const info = $("#footInfo"), acts = $("#footActs");
   if (!A.cur) { info.textContent = ""; acts.innerHTML = ""; return; }
   const parts = [A.cur.spec.meta.id];
+  if (A.lastAddress) parts.push(A.lastAddress);
+  if (A.lastTaskId) parts.push("task " + A.lastTaskId.slice(-8));
   if (A.lastRunId) parts.push("run " + A.lastRunId.slice(-8));
   if (R?.cachedCount) parts.push(R.cachedCount + " 步缓存");
   info.textContent = parts.join(" · ");
@@ -1517,7 +1591,7 @@ document.addEventListener("keydown", e => {
 /* ───────── boot ───────── */
 function reset() {
   if (A.busy) A.busy.abort();
-  Object.assign(A, { cur: null, turns: [], slotVals: {}, lastRunId: null, resume: false, need: null, planFlow: null, planAssets: [], aiAssets: [], aiNote: "", drawerOpen: false });
+  Object.assign(A, { cur: null, turns: [], slotVals: {}, lastRunId: null, lastTaskId: null, lastAddress: null, activeTaskId: null, cancelling: false, resume: false, need: null, planFlow: null, planAssets: [], aiAssets: [], aiNote: "", drawerOpen: false });
   R = null; document.body.classList.remove("split");
   $("#planInput").value = ""; $("#aiInput").value = ""; renderAssetStrip("#planAssets", []); renderAssetStrip("#aiAssets", []);
   ["#planFlow", "#dagBox", "#runFlow", "#outBox"].forEach(s => { $(s).innerHTML = ""; });

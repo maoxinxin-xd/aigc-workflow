@@ -14,8 +14,8 @@ import {
   type ScenarioDef,
   type SubmitResult,
 } from "@miragari/async-exec/core";
-import { workflowToTool, workflowToUiSchema } from "./ai-contract.js";
-import type { AigcWorkflowEngine } from "./runner.js";
+import { workflowToTool, workflowToUiSchema, type WorkflowCatalog } from "./ai-contract.js";
+import { INTERNAL_DAG_RUNNER, type WorkflowDagRunner } from "./runner.js";
 import type {
   SlotInputValue,
   WorkflowEvent,
@@ -44,8 +44,8 @@ export interface WorkflowDriverSubmitExecution {
   onlyNodeId?: string;
   /** 人工核实后放行的 unknown 节点 ID 列表 */
   acknowledgeUnknownNodeIds?: unknown;
-  /** 单条工作流内部最大并发节点数 */
-  maxConcurrency?: number;
+  /** 单条工作流内部最大并发节点数（数值或模板字符串） */
+  maxConcurrency?: number | string;
 }
 
 export interface WorkflowDriverPollExecution {
@@ -79,12 +79,20 @@ export interface WorkflowPollBody {
   unknownNodeIds: string[];
 }
 
+export interface WorkflowDriverEngineRef {
+  readonly catalog: WorkflowCatalog;
+  getRun(runId: string): Promise<WorkflowRunSnapshot | undefined>;
+  readonly [INTERNAL_DAG_RUNNER]: WorkflowDagRunner;
+}
+
 export interface WorkflowDriverOptions {
   /**
-   * 底层工作流编排引擎。
-   * 重要：其内部 router/executor 必须与挂载本 Driver 的外层 Executor 隔离，避免共享全局并发槽导致嵌套死锁。
+   * 底层工作流编排引擎（由 createWorkflowEngine 创建）。
+   * 重要：若手动挂载到自定义外层 Executor，该外层 Executor 必须与 router 所用的内层 Executor 隔离，避免共享全局并发槽导致嵌套死锁。
    */
-  engine: AigcWorkflowEngine;
+  engine?: WorkflowDriverEngineRef;
+  /** @internal 内部 DAG 执行器（供 createWorkflowEngine 内置外层 Executor 使用） */
+  dagRunner?: WorkflowDagRunner;
   /** 可选自定义工作流解析器（默认从 engine.catalog.get(workflowId) 读取） */
   resolveWorkflow?: (workflowId: string) => WorkflowSpec | undefined | Promise<WorkflowSpec | undefined>;
   /** 可选自定义 runId 生成器（默认 `wf_${ctx.taskId}`，保持与外层 taskId 1:1 可追踪） */
@@ -134,13 +142,15 @@ interface ActiveRunEntry {
   controller: AbortController;
   workflowId: string;
   fallbackBody: WorkflowPollBody;
+  done: Promise<void>;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
 
-function sanitizeCapabilityId(workflowId: string): string {
+/** 将 workflowId 规范化为默认 Capability ID（如 `brand.poster` → `wf.brand.poster`） */
+export function defaultWorkflowCapabilityId(workflowId: string): string {
   const cleaned = workflowId
     .replace(/[^A-Za-z0-9._:-]/g, "-")
     .replace(/-+/g, "-")
@@ -301,7 +311,7 @@ export function workflowToCapability(
 
   const tool = workflowToTool(spec);
   const uiSchema = workflowToUiSchema(spec);
-  const capabilityId = opts.capabilityId ?? sanitizeCapabilityId(spec.meta.id);
+  const capabilityId = opts.capabilityId ?? defaultWorkflowCapabilityId(spec.meta.id);
 
   // 构造 submit.slots 模板：必填或带默认值的槽位用强引用，纯可选槽位加 `?` 以通过 async-exec 零告警静态分析
   const slotTemplates: Record<string, string> = {};
@@ -426,7 +436,10 @@ export function createExecuteWorkflowCapability(
           when: "修改部分节点/槽位后希望复用上游缓存，或人工确认 unknown 节点后放行续跑时使用",
           input: {
             required: ["spec", "resumeFrom"],
-            properties: resumeControlProperties(),
+            properties: {
+              resumeFrom: resumeControlProperties().resumeFrom,
+              acknowledgeUnknownNodeIds: resumeControlProperties().acknowledgeUnknownNodeIds,
+            },
           },
         },
       }
@@ -454,6 +467,16 @@ export function createExecuteWorkflowCapability(
           additionalProperties: true,
           description: "可选：传给工作流插槽的键值映射",
         },
+        onlyNodeId: {
+          type: "string",
+          minLength: 1,
+          description: "可选：仅执行至指定节点及其祖先节点（单步调试）",
+        },
+        maxConcurrency: {
+          type: "integer",
+          minimum: 1,
+          description: "可选：覆盖单条工作流内部最大并行节点数",
+        },
       },
     },
     ...(scenarios ? { scenarios } : {}),
@@ -462,10 +485,11 @@ export function createExecuteWorkflowCapability(
       submit: {
         spec: "{{input.spec}}",
         slots: "{{input.slots?}}",
+        onlyNodeId: "{{input.onlyNodeId?}}",
+        maxConcurrency: "{{input.maxConcurrency?}}",
         ...(includeResume
           ? {
               resumeFrom: "{{input.resumeFrom?}}",
-              onlyNodeId: "{{input.onlyNodeId?}}",
               acknowledgeUnknownNodeIds: "{{input.acknowledgeUnknownNodeIds?}}",
             }
           : {}),
@@ -504,7 +528,7 @@ export function createExecuteWorkflowCapability(
  */
 export function registerWorkflowCapability(
   executor: { register(def: CapabilityDef): unknown },
-  engine: AigcWorkflowEngine,
+  engine: { readonly catalog: WorkflowCatalog },
   spec: WorkflowSpec,
   opts?: WorkflowCapabilityOptions,
 ): CapabilityDef {
@@ -521,7 +545,11 @@ export function registerWorkflowCapability(
  * - `cancel()`：通过 `AbortController` 优雅中止在途工作流。
  */
 export function createWorkflowDriver(opts: WorkflowDriverOptions): Driver {
-  const { engine, onEvent } = opts;
+  const dagRunner = opts.dagRunner ?? opts.engine?.[INTERNAL_DAG_RUNNER];
+  if (!dagRunner) {
+    throw new Error("createWorkflowDriver requires an engine created by createWorkflowEngine()");
+  }
+  const { onEvent } = opts;
   const treatOrphanRunningAsUnknown = opts.treatOrphanRunningAsUnknown ?? true;
   const activeRuns = new Map<string, ActiveRunEntry>();
   /** 缓存尚未或无法落盘的终态兜底结果（例如引擎内部未捕获异常） */
@@ -663,7 +691,7 @@ export function createWorkflowDriver(opts: WorkflowDriverOptions): Driver {
       } else if (typeof rendered.workflowId === "string" && rendered.workflowId.trim()) {
         spec = opts.resolveWorkflow
           ? await opts.resolveWorkflow(rendered.workflowId)
-          : engine.catalog.get(rendered.workflowId);
+          : dagRunner.catalog.get(rendered.workflowId);
         if (!spec) {
           return {
             kind: "fatal",
@@ -741,6 +769,10 @@ export function createWorkflowDriver(opts: WorkflowDriverOptions): Driver {
       // 3. 后台非阻塞启动 DAG，立刻返回 runId 作为 remoteId
       const runId = opts.makeRunId ? opts.makeRunId(ctx) : `wf_${ctx.taskId}`;
       const controller = new AbortController();
+      let resolveDone!: () => void;
+      const done = new Promise<void>((resolve) => {
+        resolveDone = resolve;
+      });
       const entry: ActiveRunEntry = {
         controller,
         workflowId: spec.meta.id,
@@ -752,12 +784,13 @@ export function createWorkflowDriver(opts: WorkflowDriverOptions): Driver {
           outputs: {},
           unknownNodeIds: [],
         },
+        done,
       };
       activeRuns.set(runId, entry);
       crashedRuns.delete(runId);
 
-      void engine
-        .run(spec, {
+      void dagRunner
+        .runDag(spec, {
           runId,
           slots,
           ...(typeof rendered.resumeFrom === "string" && rendered.resumeFrom.trim()
@@ -809,6 +842,7 @@ export function createWorkflowDriver(opts: WorkflowDriverOptions): Driver {
         })
         .finally(() => {
           activeRuns.delete(runId);
+          resolveDone();
         });
 
       const body = { runId, workflowId: spec.meta.id, status: "running" };
@@ -845,7 +879,7 @@ export function createWorkflowDriver(opts: WorkflowDriverOptions): Driver {
         };
       }
 
-      const snapshot = await engine.getRun(runId);
+      const snapshot = await dagRunner.getRun(runId);
       const active = activeRuns.get(runId);
 
       // 首帧尚未完成第一次 runStore.saveRun，返回兜底 running 避免误判丢失
@@ -902,6 +936,12 @@ export function createWorkflowDriver(opts: WorkflowDriverOptions): Driver {
       const active = activeRuns.get(rendered.runId);
       if (!active) return false;
       active.controller.abort();
+      await Promise.race([
+        active.done,
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 250);
+        }),
+      ]);
       return true;
     },
   };
