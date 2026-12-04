@@ -199,7 +199,7 @@ function defaultWorkflowCompletion(): CapabilityDef["completion"] {
         running: "running",
         succeeded: "succeeded",
         failed: "failed",
-        unknown: "failed",
+        unknown: "unknown",
         paused: "failed",
       },
     },
@@ -398,6 +398,28 @@ export function workflowToCapability(
       ...(opts.policy?.cancelTimeoutMs !== undefined
         ? { cancelTimeoutMs: opts.policy.cancelTimeoutMs }
         : {}),
+    },
+    ...(spec.meta.whenToUse?.length || spec.meta.whenNotToUse?.length
+      ? {
+          "x-routing": {
+            ...(spec.meta.whenToUse?.length ? { whenToUse: spec.meta.whenToUse } : {}),
+            ...(spec.meta.whenNotToUse?.length ? { whenNotToUse: spec.meta.whenNotToUse } : {}),
+          },
+        }
+      : {}),
+    "x-ui": {
+      title: spec.meta.name,
+      tagline: spec.meta.summary,
+      ...(includeResume ? { hiddenFields: [...RESERVED_RESUME_FIELDS] } : {}),
+      fields: uiSchema.fields.map((f) => ({
+        name: f.name,
+        label: f.label,
+        kind: f.kind,
+        required: f.required,
+        ...(f.description ? { description: f.description } : {}),
+        ...(f.default !== undefined ? { default: f.default } : {}),
+        ...(f.options?.length ? { options: f.options } : {}),
+      })),
     },
     "x-workflow-meta": {
       workflowId: spec.meta.id,

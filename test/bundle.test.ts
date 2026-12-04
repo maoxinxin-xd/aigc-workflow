@@ -149,6 +149,9 @@ function makeFakeRouterWithCatalog(opts: {
     plan: async () => {
       throw new Error("not used");
     },
+    dispatch: async () => {
+      throw new Error("not used");
+    },
     run: async (req) => {
       if (opts.onRun) return opts.onRun(req);
       return {

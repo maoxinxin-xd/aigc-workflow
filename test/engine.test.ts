@@ -45,6 +45,9 @@ function createFakeRouter(handlers: {
     plan: async () => {
       throw new Error("not used in fake");
     },
+    dispatch: async () => {
+      throw new Error("not used in fake");
+    },
     run: handlers.onRun,
     replay: async (address, input) => {
       if (handlers.onReplay) return handlers.onReplay(address, input);
@@ -319,7 +322,7 @@ describe("engine execution, caching, unknown guard, AI contract, planner, and sq
       maxConcurrency: 1,
     });
     const r1 = await engine.waitTask(s1.taskId);
-    assert.equal(r1?.task.status, "failed");
+    assert.equal(r1?.task.status, "unknown");
     assert.equal(r1?.task.error?.nextAction, "ask_user");
     assert.equal(r1?.snapshot?.status, "unknown");
     assert.equal(r1?.snapshot?.nodes.gen_a.submissionUncertain, true);
@@ -333,7 +336,7 @@ describe("engine execution, caching, unknown guard, AI contract, planner, and sq
     });
     assert.equal(s2.address, "wf.brand.ip-poster#resume");
     const r2 = await engine.waitTask(s2.taskId);
-    assert.equal(r2?.task.status, "failed");
+    assert.equal(r2?.task.status, "unknown");
     assert.equal(r2?.task.error?.nextAction, "ask_user");
     assert.equal(r2?.snapshot?.status, "unknown");
     assert.equal(r2?.snapshot?.error?.code, "UNKNOWN_SUBMISSION_GUARD");

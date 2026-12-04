@@ -63,6 +63,9 @@ function extractFromRecord(
     { key: "model_url", kind: "model3d" },
     { key: "pbr_model", kind: "model3d" },
     { key: "image_url", kind: "image" },
+    { key: "downloadUrl", kind: fallbackKind },
+    { key: "download_url", kind: fallbackKind },
+    { key: "file_url", kind: fallbackKind },
     { key: "url", kind: fallbackKind },
   ];
 
@@ -156,27 +159,45 @@ export function defaultExtractArtifacts(
     return assets;
   }
 
-  const walk = (node: unknown, depth: number): void => {
+  const CONTAINER_KIND_HINTS: Record<string, WorkflowMediaKind | undefined> = {
+    images: "image",
+    videos: "video",
+    audios: "audio",
+    models: "model3d",
+    modelFiles: "model3d",
+    model_files: "model3d",
+  };
+
+  const walk = (node: unknown, depth: number, currentKind: WorkflowMediaKind): void => {
     if (!node || depth > 6) return;
+    if (typeof node === "string") {
+      const trimmed = node.trim();
+      if (/^https?:\/\/|^data:/i.test(trimmed)) {
+        push({ kind: currentKind, url: trimmed });
+      }
+      return;
+    }
     if (Array.isArray(node)) {
-      for (const item of node) walk(item, depth + 1);
+      for (const item of node) walk(item, depth + 1, currentKind);
       return;
     }
     if (typeof node !== "object") return;
     const rec = node as Record<string, unknown>;
 
-    const direct = extractFromRecord(rec, fallbackKind);
+    const direct = extractFromRecord(rec, currentKind);
     if (direct) {
       push(direct);
     }
 
-    // 遍历常见嵌套容器
+    // 遍历常见嵌套容器（包括对象数组、纯 URL 字符串数组、以及嵌套工作流 outputs）
     for (const containerKey of [
       "data",
       "images",
       "videos",
       "audios",
       "models",
+      "modelFiles",
+      "model_files",
       "results",
       "output",
       "outputs",
@@ -188,12 +209,13 @@ export function defaultExtractArtifacts(
       "tracks",
     ]) {
       if (rec[containerKey] !== undefined) {
-        walk(rec[containerKey], depth + 1);
+        const nextKind = CONTAINER_KIND_HINTS[containerKey] ?? currentKind;
+        walk(rec[containerKey], depth + 1, nextKind);
       }
     }
   };
 
-  walk(output, 0);
+  walk(output, 0, fallbackKind);
   return assets;
 }
 

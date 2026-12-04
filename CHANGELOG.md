@@ -2,6 +2,15 @@
 
 All notable changes to `@miragari/aigc-workflow` will be documented in this file.
 
+## [0.3.0] - 2026-12-04
+
+### Changed
+- **Native `unknown` status passthrough (`src/driver.ts`)**: `defaultWorkflowCompletion()` now maps workflow `"unknown"` status directly to `@miragari/async-exec` native `"unknown"` terminal status (`OUTCOME_UNKNOWN` + `workflow-unknown-guard`), preserving end-to-end anti-double-billing guard semantics across outer `Executor` and `aigc-router`.
+- **Enhanced generic artifact extraction (`src/artifact.ts`)**: `defaultExtractArtifacts()` now supports plain URL string arrays (`images`, `videos`, `audios`, `modelFiles` / `model_files`) as well as `downloadUrl` / `download_url` / `file_url` fields without hardcoding any vendor logic.
+
+### Added
+- **Portable `x-routing` and `x-ui` extensions on `workflowToCapability()` (`src/driver.ts`)**: emits standard `x-routing` (`whenToUse` / `whenNotToUse`) and `x-ui` (`title` / `tagline` / `hiddenFields` / `fields`) alongside existing `x-workflow-*` extensions so outer `@miragari/aigc-router` instances consume compiled workflow capabilities with zero coupling.
+
 ## [0.2.0] - 2026-12-04
 
 ### Changed

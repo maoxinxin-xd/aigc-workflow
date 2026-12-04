@@ -78,6 +78,9 @@ function makeFakeRouter(onRun: (req: Parameters<AigcRouter["run"]>[0]) => Promis
     plan: async () => {
       throw new Error("unused");
     },
+    dispatch: async () => {
+      throw new Error("unused");
+    },
     run: onRun,
     replay: async () => {
       throw new Error("unused");
@@ -197,7 +200,7 @@ describe("edge cases: AbortSignal, onlyNodeId, Vision fallback, preset labels, a
     // 第 2 次运行命中 unknown
     const sUnk = await engine.submit(spec, { slots: { photo: "preset:cup" }, resumeFrom: paused!.snapshot!.runId });
     const unk = await engine.waitTask(sUnk.taskId);
-    assert.equal(unk?.task.status, "failed");
+    assert.equal(unk?.task.status, "unknown");
     assert.equal(unk?.task.error?.nextAction, "ask_user");
     assert.equal(unk?.snapshot?.status, "unknown");
     assert.equal(unk?.snapshot?.nodes.gen_1.submissionUncertain, true);

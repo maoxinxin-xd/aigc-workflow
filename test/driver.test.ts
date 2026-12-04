@@ -56,6 +56,9 @@ function createFakeRouter(
     plan: async () => {
       throw new Error("not used");
     },
+    dispatch: async () => {
+      throw new Error("not used");
+    },
     run: onRun,
     replay: async (address, input) => ({
       status: "succeeded",
@@ -412,22 +415,24 @@ describe("x-workflow driver & workflowToCapability compiler", () => {
       poll: { intervalMs: 15, backoff: 1, maxIntervalMs: 30 },
     });
 
-    // 1. 首次运行撞上 gen_draft unknown -> 外层标注 ask_user 且不可自动重试
+    // 1. 首次运行撞上 gen_draft unknown -> 外层原生透传 status="unknown" 且标注 ask_user 不可自动重试
     const t1 = await outer.submit("wf.brand.unknown-test#run", { topic: "防双扣测试" });
     const r1 = await outer.wait(t1.taskId, { timeoutMs: 5000 });
-    assert.equal(r1?.status, "failed");
+    assert.equal(r1?.status, "unknown");
+    assert.equal(r1?.error?.code, "OUTCOME_UNKNOWN");
     assert.equal(r1?.error?.rule, "workflow-unknown-guard");
     assert.equal(r1?.error?.nextAction, "ask_user");
     assert.equal(r1?.error?.retryable, false);
     assert.equal(genDraftAttempts, 1);
 
-    // 2. 未传 acknowledgeUnknownNodeIds 直接 #resume -> 依然被防双扣拦截，绝不二次调 router
+    // 2. 未传 acknowledgeUnknownNodeIds 直接 #resume -> 依然被防双扣拦截为 unknown，绝不二次调 router
     const t2 = await outer.submit("wf.brand.unknown-test#resume", {
       topic: "防双扣测试",
       resumeFrom: r1!.remoteId!,
     });
     const r2 = await outer.wait(t2.taskId, { timeoutMs: 5000 });
-    assert.equal(r2?.status, "failed");
+    assert.equal(r2?.status, "unknown");
+    assert.equal(r2?.error?.code, "OUTCOME_UNKNOWN");
     assert.equal(r2?.error?.rule, "workflow-unknown-guard");
     assert.equal(r2?.error?.nextAction, "ask_user");
     assert.equal(genDraftAttempts, 1);
