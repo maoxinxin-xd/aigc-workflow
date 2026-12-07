@@ -11,6 +11,14 @@ export {
   type WorkflowTaskView,
 } from "./engine.js";
 export { pinNodeFromSnapshot } from "./runner.js";
+export type {
+  AdvanceRunOptions,
+  AdvanceRunResult,
+  StartRunOptions,
+  StartRunResult,
+  SweepDueRunsOptions,
+  SweepDueRunsResult,
+} from "./stateless.js";
 export {
   inspectPinCandidates,
   templatizePinnedNode,
@@ -152,6 +160,7 @@ export type {
   WorkflowAsset,
   WorkflowConstant,
   WorkflowEdge,
+  WorkflowEngineMode,
   WorkflowEngineOptions,
   WorkflowEvent,
   WorkflowExample,
@@ -161,6 +170,7 @@ export type {
   WorkflowNode,
   WorkflowOutputDef,
   WorkflowOutputValue,
+  WorkflowRunConfig,
   WorkflowRunListFilter,
   WorkflowRunSnapshot,
   WorkflowRunStatus,

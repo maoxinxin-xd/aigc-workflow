@@ -275,6 +275,8 @@ export interface NodeRunState {
   output?: NodeOutput;
   address?: string;
   taskId?: string;
+  /** true 表示无状态推进器已抢占提交权、正在调用上游但尚未回写 taskId；若租约过期仍如此则严禁重提并直接熔断 unknown */
+  submitting?: boolean;
   /** true 表示底层 async-exec 返回 unknown，可能已扣费，严禁自动重试 */
   submissionUncertain?: boolean;
   /** 图被修改但上一次提交结果仍不确定，提醒人工核对 */
@@ -311,12 +313,30 @@ export interface WorkflowOutputValue {
   assets?: WorkflowAsset[];
 }
 
+/** 可持久化的非敏感运行期参数（供无状态多实例推进恢复使用，绝不含任何凭据或 LLM 客户端实例） */
+export interface WorkflowRunConfig {
+  onlyNodeId?: string;
+  maxConcurrency?: number;
+  enabledCapabilityIds?: string[];
+  strictPin?: boolean;
+}
+
 export interface WorkflowRunSnapshot {
   runId: string;
   workflowId: string;
   workflowVersion?: string;
   graphHash: string;
   status: WorkflowRunStatus;
+  /** 乐观锁递增版本号（初始 1），供无状态多实例 CAS 原子更新 */
+  version?: number;
+  /** 无状态多实例推进短租约到期时间戳（毫秒）；非空且 > now 时其余实例自动跳过避免并发重跑 */
+  leaseUntil?: number;
+  /** 无状态模式下一次建议推进/Cron 扫描时间戳（毫秒） */
+  nextPollAt?: number;
+  /** 本次运行固化下来的完整工作流图快照（任意无状态实例无需外部查库即可独立推进，且隔离后续模板修改） */
+  specSnapshot?: WorkflowSpec;
+  /** 本次运行的非敏感配置（onlyNodeId / maxConcurrency / enabledCapabilityIds / strictPin） */
+  runConfig?: WorkflowRunConfig;
   /** 运行级非敏感租户/渠道作用域（不参与节点内容签名哈希，用于跨租户缓存隔离与续跑沿用） */
   executionScope?: TaskScope;
   resolvedSlots: Record<string, ResolvedSlotValue>;
@@ -376,8 +396,20 @@ export interface WorkflowRunListFilter {
 
 export interface WorkflowRunStore {
   saveRun(snapshot: WorkflowRunSnapshot): Promise<void> | void;
+  /**
+   * 原子 CAS 条件保存（供无状态多实例推进防并发覆盖）：
+   * - `expectedVersion === 0`：仅当 `runId` 不存在时插入；
+   * - `expectedVersion > 0`：仅当已存在记录的 `(version ?? 1) === expectedVersion` 时覆盖更新。
+   * 返回 `true` 表示写入成功，`false` 表示发生版本冲突。
+   */
+  compareAndSaveRun?(
+    snapshot: WorkflowRunSnapshot,
+    expectedVersion: number,
+  ): Promise<boolean> | boolean;
   getRun(runId: string): Promise<WorkflowRunSnapshot | undefined> | WorkflowRunSnapshot | undefined;
   listRuns(workflowId?: string, filter?: WorkflowRunListFilter): Promise<WorkflowRunSnapshot[]> | WorkflowRunSnapshot[];
+  /** 列出到点且无有效租约的在途运行（status === "running"），供定时 Cron 批量扫盘推进 */
+  listDueRuns?(now: number, limit?: number): Promise<WorkflowRunSnapshot[]> | WorkflowRunSnapshot[];
   deleteRun(runId: string): Promise<void> | void;
 }
 
@@ -388,7 +420,19 @@ export interface WorkflowLibraryStore {
   deleteWorkflow(workflowId: string): Promise<void> | void;
 }
 
+export type WorkflowEngineMode = "worker" | "stateless";
+
 export interface WorkflowEngineOptions {
+  /**
+   * 引擎运行模式（默认 `"worker"`）：
+   * - `"worker"`：单实例常驻进程模式，外层 async-exec 自动后台轮询并持有内存活跃句柄；
+   * - `"stateless"`：无状态多实例模式，不启后台常驻轮询循环，由 `submitNow / pollOnce / advanceRun / sweepDueRuns` 按需推进。
+   */
+  mode?: WorkflowEngineMode;
+  /** 无状态模式下单次 `advanceRun` 持有的短租约时长（毫秒，默认 30_000） */
+  leaseMs?: number;
+  /** 无状态模式下在途异步节点未提供 nextPollAt 时的默认建议推进间隔（毫秒，默认 2_000） */
+  defaultPollIntervalMs?: number;
   /** 用于执行 generate 节点的单步 AI 路由器（其内部 Executor 与工作流外层 Executor 隔离） */
   router: AigcRouter;
   /** 用于 llm 节点、动态规划和 AI 自动填槽的 LLM（支持任意 BaseLlmClient / LlmAdapter） */

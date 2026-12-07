@@ -144,6 +144,11 @@ function makeMockRouter(capturedPrompts: string[]): AigcRouter {
     dispatch: async () => {
       throw new Error("not used");
     },
+    dispatchReplay: async () => {
+      throw new Error("not used");
+    },
+    pollTask: async () => undefined,
+    cancelTask: async () => undefined,
     run: async (req) => {
       capturedPrompts.push(req.prompt ?? "");
       return {

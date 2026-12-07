@@ -152,6 +152,11 @@ function makeFakeRouterWithCatalog(opts: {
     dispatch: async () => {
       throw new Error("not used");
     },
+    dispatchReplay: async () => {
+      throw new Error("not used");
+    },
+    pollTask: async () => undefined,
+    cancelTask: async () => undefined,
     run: async (req) => {
       if (opts.onRun) return opts.onRun(req);
       return {

@@ -48,6 +48,11 @@ function createFakeRouter(handlers: {
     dispatch: async () => {
       throw new Error("not used in fake");
     },
+    dispatchReplay: async () => {
+      throw new Error("not used in fake");
+    },
+    pollTask: async () => undefined,
+    cancelTask: async () => undefined,
     run: handlers.onRun,
     replay: async (address, input) => {
       if (handlers.onReplay) return handlers.onReplay(address, input);

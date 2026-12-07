@@ -59,6 +59,11 @@ function createFakeRouter(
     dispatch: async () => {
       throw new Error("not used");
     },
+    dispatchReplay: async () => {
+      throw new Error("not used");
+    },
+    pollTask: async () => undefined,
+    cancelTask: async () => undefined,
     run: onRun,
     replay: async (address, input) => ({
       status: "succeeded",

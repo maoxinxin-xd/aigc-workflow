@@ -1,18 +1,25 @@
-import { extractJsonObject, type InputAsset, type LlmMessage } from "@miragari/aigc-router";
+import { extractJsonObject, type LlmMessage } from "@miragari/aigc-router";
 import type { TaskScope } from "@miragari/async-exec/core";
 import { fillSlots, WorkflowCatalog, type FillSlotsResult } from "./ai-contract.js";
 import { ArtifactExtractorRegistry, PassthroughAssetStore } from "./artifact.js";
 import { splitCapabilityAddress } from "./bundle-core.js";
 import { planWorkflow, type PlanWorkflowOptions, type PlanWorkflowResult } from "./planner.js";
 import {
-  extractRefs,
   interpolateTemplate,
-  parseRef,
-  resolveParsedRef,
-  resolvePinnedTemplate,
   type RuntimeRefContext,
 } from "./refs.js";
 import { computeGraphHash, computeNodeSignatures, reconcileRunSnapshot } from "./signature.js";
+import {
+  computeWorkflowOutputs,
+  createStatelessController,
+  prepareGenerateAction,
+  type AdvanceRunOptions,
+  type AdvanceRunResult,
+  type StartRunOptions,
+  type StartRunResult,
+  type SweepDueRunsOptions,
+  type SweepDueRunsResult,
+} from "./stateless.js";
 import { MemoryRunStore } from "./store.js";
 import type {
   GenerateNode,
@@ -25,9 +32,7 @@ import type {
   WorkflowEngineOptions,
   WorkflowEvent,
   WorkflowLlmAdapter,
-  WorkflowMediaKind,
   WorkflowNode,
-  WorkflowOutputValue,
   WorkflowRunListFilter,
   WorkflowRunSnapshot,
   WorkflowRunStatus,
@@ -70,19 +75,6 @@ export type DagRunResult =
       missing: MissingSlotPrompt[];
       errors: string[];
     };
-
-const MEDIA_KIND_LABELS: Record<WorkflowMediaKind, string> = {
-  image: "图片",
-  video: "视频",
-  audio: "音频",
-  model3d: "3D 模型",
-};
-
-function toRouterAssetKind(kind: WorkflowMediaKind): "image" | "video" | "audio" {
-  if (kind === "video") return "video";
-  if (kind === "audio") return "audio";
-  return "image";
-}
 
 function makeRunId(): string {
   return crypto.randomUUID();
@@ -147,6 +139,10 @@ export interface WorkflowDagRunner {
     },
   ): Promise<FillSlotsResult>;
   runDag(specOrId: WorkflowSpec | string, opts?: DagRunOptions): Promise<DagRunResult>;
+  startRun(specOrId: WorkflowSpec | string, opts?: StartRunOptions): Promise<StartRunResult>;
+  advanceRun(runId: string, opts?: AdvanceRunOptions): Promise<AdvanceRunResult>;
+  sweepDueRuns(opts?: SweepDueRunsOptions): Promise<SweepDueRunsResult>;
+  cancelRun(runId: string): Promise<WorkflowRunSnapshot | undefined>;
   getRun(runId: string): Promise<WorkflowRunSnapshot | undefined>;
   listRuns(workflowId?: string, filter?: WorkflowRunListFilter): Promise<WorkflowRunSnapshot[]>;
 }
@@ -362,49 +358,27 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
     routerTrace?: NodeRunState["routerTrace"];
     error?: NodeRunState["error"];
   }> {
-    let runResult;
-    let pinFallback: NodeRunState["pinFallback"] | undefined;
-    let usePinned = Boolean(node.pinned);
+    const action = prepareGenerateAction({
+      node,
+      ctx,
+      strictPin: Boolean(engineOpts.strictPin),
+      enabledCapabilityIds: runCtx?.enabledCapabilityIds,
+      checkCatalogAvailability,
+      onEvent,
+    });
 
-    if (node.pinned) {
-      const available = checkCatalogAvailability(node.pinned.address, runCtx?.enabledCapabilityIds);
-      if (available === false) {
-        const { capabilityId } = splitCapabilityAddress(node.pinned.address);
-        const reason = `当前环境未注册或未授权 pinned 能力「${node.pinned.address}」（capabilityId=${capabilityId}）`;
-        if (engineOpts.strictPin) {
-          return {
-            status: "failed",
-            address: node.pinned.address,
-            error: {
-              code: "PINNED_CAPABILITY_MISSING",
-              message: `严格 pin 模式下节点「${node.title}」执行中止：${reason}`,
-            },
-          };
-        }
-        if (!node.prompt || !node.prompt.trim()) {
-          return {
-            status: "failed",
-            address: node.pinned.address,
-            error: {
-              code: "PINNED_CAPABILITY_MISSING",
-              message: `节点「${node.title}」的 ${reason}，且缺少语义 prompt 无法自动降级`,
-            },
-          };
-        }
-        usePinned = false;
-        pinFallback = { pinnedAddress: node.pinned.address, reason };
-        onEvent?.({
-          type: "node_pin_fallback",
-          nodeId: node.id,
-          pinnedAddress: node.pinned.address,
-          reason,
-        });
-      }
+    if (action.kind === "error") {
+      return {
+        status: "failed",
+        address: action.address,
+        error: action.error,
+      };
     }
 
-    if (usePinned && node.pinned) {
-      const resolvedInput = resolvePinnedTemplate(node.pinned.inputTemplate, ctx) as Record<string, unknown>;
-      runResult = await engineOpts.router.replay(node.pinned.address, resolvedInput, {
+    const pinFallback = action.kind === "dynamic" ? action.pinFallback : undefined;
+    let runResult;
+    if (action.kind === "pinned") {
+      runResult = await engineOpts.router.replay(action.address, action.input, {
         ...(node.waitTimeoutMs ? { waitTimeoutMs: node.waitTimeoutMs } : {}),
         ...(runCtx?.executionScope ? { executionScope: runCtx.executionScope } : {}),
         signal,
@@ -413,75 +387,8 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
         },
       });
     } else {
-      const promptInterp = interpolateTemplate(node.prompt, ctx);
-      const reqInterp = interpolateTemplate(node.requirements, ctx);
-
-      // 汇总媒体资产：优先保留 assetBindings 中的显式 roleHint，再去重合并正文引用到的媒体
-      const assetList: InputAsset[] = [];
-      const seenKeys = new Set<string>();
-
-      const pushWorkflowAsset = (asset: WorkflowAsset, roleHint?: string): void => {
-        const key = `${asset.kind}:${asset.url}`;
-        if (seenKeys.has(key)) return;
-        seenKeys.add(key);
-        assetList.push({
-          kind: toRouterAssetKind(asset.kind),
-          url: asset.url,
-          ...(roleHint || asset.label ? { roleHint: roleHint ?? asset.label } : {}),
-          ...(asset.width ? { width: asset.width } : {}),
-          ...(asset.height ? { height: asset.height } : {}),
-          ...(asset.durationSec ? { durationSec: asset.durationSec } : {}),
-          ...(asset.mimeType ? { mimeType: asset.mimeType } : {}),
-          ...(asset.label ? { label: asset.label } : {}),
-        });
-      };
-
-      for (const binding of node.assetBindings ?? []) {
-        const refs = extractRefs(binding.source);
-        for (const r of refs) {
-          const parsed = parseRef(r);
-          if (!parsed) throw new Error(`无效的 assetBinding 引用：${binding.source}`);
-          const resolved = resolveParsedRef(parsed, ctx);
-          if (resolved.kind !== "assets") {
-            throw new Error(`assetBinding 引用 ${binding.source} 必须指向媒体资产`);
-          }
-          for (const a of resolved.assets ?? []) {
-            pushWorkflowAsset(a, binding.roleHint ?? a.label ?? resolved.sourceLabel);
-          }
-        }
-      }
-
-      for (const item of [...promptInterp.collectedAssets, ...reqInterp.collectedAssets]) {
-        pushWorkflowAsset(item.asset, item.roleHint);
-      }
-
-      // 降级后如果原 node.target 同样不可用，则忽略失效 target，交给 router 按语义动态选型
-      const effectiveTarget =
-        node.target && (!pinFallback || checkCatalogAvailability(node.target, runCtx?.enabledCapabilityIds) !== false)
-          ? node.target
-          : undefined;
-
-      const intentParts = [
-        `目标生成模态：${MEDIA_KIND_LABELS[node.outputKind]}（${node.outputKind}）`,
-        promptInterp.text.trim(),
-        reqInterp.text.trim() ? `附加要求：${reqInterp.text.trim()}` : "",
-      ].filter(Boolean);
-
-      const routeHintParts = [
-        !effectiveTarget ? `优先选择输出模态为 ${node.outputKind}（${MEDIA_KIND_LABELS[node.outputKind]}）的能力。` : "",
-        node.routeHints ?? "",
-      ].filter(Boolean);
-
       runResult = await engineOpts.router.run({
-        intent: intentParts.join("\n"),
-        prompt: promptInterp.text.trim(),
-        ...(assetList.length ? { assets: assetList } : {}),
-        ...(effectiveTarget ? { target: effectiveTarget } : {}),
-        ...(routeHintParts.length ? { routeHints: routeHintParts.join(" ") } : {}),
-        ...(node.compileHints ? { compileHints: node.compileHints } : {}),
-        allowPromptRewrite: node.allowPromptRewrite ?? false,
-        ...(node.allowFallback !== undefined ? { allowFallback: node.allowFallback } : {}),
-        ...(node.waitTimeoutMs ? { waitTimeoutMs: node.waitTimeoutMs } : {}),
+        ...action.request,
         ...(runCtx?.executionScope ? { executionScope: runCtx.executionScope } : {}),
         ...(runCtx?.enabledCapabilityIds ? { enabledCapabilityIds: runCtx.enabledCapabilityIds } : {}),
         ...(runCtx?.llm ? { llm: runCtx.llm } : {}),
@@ -739,26 +646,7 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
     let haltError: WorkflowRunSnapshot["error"] | undefined;
 
     const markEndOutputs = (): void => {
-      for (const outDef of spec.outputs) {
-        const refs = extractRefs(outDef.source);
-        const parsed = refs[0] ? parseRef(refs[0]) : null;
-        if (!parsed) continue;
-        try {
-          const val = resolveParsedRef(parsed, ctx);
-          const item: WorkflowOutputValue = {
-            name: outDef.name,
-            kind: outDef.kind,
-            ...(outDef.description ? { description: outDef.description } : {}),
-            ...(val.kind === "text" ? { text: val.text } : {}),
-            ...(val.kind === "assets" && val.assets?.length
-              ? { asset: val.assets[0], assets: val.assets }
-              : {}),
-          };
-          snapshot.outputs[outDef.name] = item;
-        } catch {
-          // onlyNodeId 模式下部分下游尚未运行，忽略未生成的 output
-        }
-      }
+      snapshot.outputs = computeWorkflowOutputs(spec, ctx);
     };
 
     const runNode = async (node: WorkflowNode): Promise<void> => {
@@ -984,6 +872,18 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
     };
   }
 
+  const stateless = createStatelessController({
+    engineOpts,
+    catalog,
+    runStore,
+    assetStore,
+    extractors,
+    defaultMaxConcurrency,
+    resolveSpec,
+    executeLlmNode,
+    checkCatalogAvailability,
+  });
+
   return {
     catalog,
     extractors,
@@ -1011,6 +911,10 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
     },
 
     runDag: runWorkflow,
+    startRun: stateless.startRun,
+    advanceRun: stateless.advanceRun,
+    sweepDueRuns: stateless.sweepDueRuns,
+    cancelRun: stateless.cancelRun,
 
     async getRun(runId: string) {
       return runStore.getRun(runId);

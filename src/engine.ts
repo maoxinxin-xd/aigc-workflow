@@ -4,8 +4,11 @@ import {
   isTerminal,
   type CapabilityDef,
   type ListFilter,
+  type PollOnceOptions,
   type PollTiming,
   type SubmitOptions,
+  type SweepDueTasksOptions,
+  type SweepDueTasksResult,
   type Task,
   type TaskScope,
 } from "@miragari/async-exec/core";
@@ -25,8 +28,17 @@ import {
   type WorkflowDagRunner,
 } from "./runner.js";
 import type {
+  AdvanceRunOptions,
+  AdvanceRunResult,
+  StartRunOptions,
+  StartRunResult,
+  SweepDueRunsOptions,
+  SweepDueRunsResult,
+} from "./stateless.js";
+import type {
   SlotInputValue,
   WorkflowAsset,
+  WorkflowEngineMode,
   WorkflowEngineOptions,
   WorkflowEvent,
   WorkflowLlmAdapter,
@@ -81,6 +93,7 @@ export interface SubmitWorkflowResult {
   runId: string;
   address: string;
   task: Task;
+  snapshot?: WorkflowRunSnapshot;
 }
 
 export interface SubmitByIntentOptions {
@@ -170,6 +183,27 @@ export interface AigcWorkflowEngine {
   /** 通过 async-exec 提交工作流执行（立即返回 taskId / runId / address，自动路由 #run 与 #resume） */
   submit(specOrId: WorkflowSpec | string, opts?: SubmitWorkflowOptions): Promise<SubmitWorkflowResult>;
 
+  /** 无状态立即提交：通过外层 async-exec.submitNow() 同步完成首次非阻塞推进并返回 task 与最新快照 */
+  submitNow(specOrId: WorkflowSpec | string, opts?: SubmitWorkflowOptions): Promise<SubmitWorkflowResult>;
+
+  /** 无状态按需懒轮询：推进外层 async-exec 任务一步并返回最新 task 与快照 */
+  pollOnce(taskId: string, opts?: PollOnceOptions): Promise<WorkflowTaskView | undefined>;
+
+  /** 无状态批量扫盘：透传外层 async-exec.sweepDueTasks() 供定时 Cron 触发 */
+  sweepDueTasks(opts?: SweepDueTasksOptions): Promise<SweepDueTasksResult>;
+
+  /** 无状态直推原语：在 WorkflowRunStore 中创建运行快照并执行首次非阻塞推进 */
+  startRun(specOrId: WorkflowSpec | string, opts?: StartRunOptions): Promise<StartRunResult>;
+
+  /** 无状态单步推进：CAS 抢占短租约 → 轮询在途 generate → 推进就绪节点 → 释放租约返回 */
+  advanceRun(runId: string, opts?: AdvanceRunOptions): Promise<AdvanceRunResult>;
+
+  /** 无状态批量扫盘推进：拉取 WorkflowRunStore 中到期 running 快照逐条调用 advanceRun */
+  sweepDueRuns(opts?: SweepDueRunsOptions): Promise<SweepDueRunsResult>;
+
+  /** 无状态取消运行：级联取消在途内层任务并通过 CAS 置为 paused */
+  cancelRun(runId: string): Promise<WorkflowRunSnapshot | undefined>;
+
   /** 自然语言填槽后通过 async-exec 提交工作流执行（缺参返 need_input，0 提交、0 生图费） */
   submitByIntent(
     specOrId: WorkflowSpec | string,
@@ -235,6 +269,7 @@ function hasObjectSlotValue(slots?: Record<string, SlotInputValue | undefined>):
  * - 内置事件缓冲总线，支持 `submit` 后任意时刻 `subscribe(taskId)` 无损回放双层事件流。
  */
 export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWorkflowEngine {
+  const mode: WorkflowEngineMode = engineOpts.mode ?? "worker";
   const dagRunner = createWorkflowDagRunner(engineOpts);
   const pollTiming: PollTiming = {
     intervalMs: engineOpts.poll?.intervalMs ?? DEFAULT_POLL_TIMING.intervalMs,
@@ -304,11 +339,13 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
   };
 
   const executor = new Executor({
+    mode,
     store: engineOpts.taskStore ?? new MemoryStore(),
     maxConcurrency: Math.max(1, engineOpts.outerMaxConcurrency ?? 16),
     drivers: [
       createWorkflowDriver({
         dagRunner,
+        mode,
         treatOrphanRunningAsUnknown: engineOpts.treatOrphanRunningAsUnknown ?? true,
         consumeLlmOverride: (id) => {
           const found = llmOverrides.get(id);
@@ -380,9 +417,10 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
     };
   };
 
-  const submit = async (
+  const submitInternal = async (
     specOrId: WorkflowSpec | string,
     opts: SubmitWorkflowOptions = {},
+    immediate: boolean,
   ): Promise<SubmitWorkflowResult> => {
     await ensureStarted();
 
@@ -458,16 +496,23 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
         : undefined;
 
     let taskId: string;
+    let task: Task;
     try {
-      const res = await executor.submit(address, params, submitOpts);
-      taskId = res.taskId;
+      if (immediate) {
+        task = await executor.submitNow(address, params, submitOpts);
+        taskId = task.id;
+      } else {
+        const res = await executor.submit(address, params, submitOpts);
+        taskId = res.taskId;
+        task = (await executor.get(taskId))!;
+      }
     } catch (err) {
       if (llmOverrideId) llmOverrides.delete(llmOverrideId);
       throw err;
     }
-    const task = (await executor.get(taskId))!;
     if (llmOverrideId && isTerminal(task.status)) llmOverrides.delete(llmOverrideId);
     const runId = task.remoteId ?? `wf_${taskId}`;
+    const snapshot = immediate ? await dagRunner.getRun(runId) : undefined;
 
     if (opts.onEvent && !isTerminal(task.status)) {
       const userListener = opts.onEvent;
@@ -492,7 +537,43 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
       executor.on("update", onTaskUpdate);
     }
 
-    return { taskId, runId, address, task };
+    return {
+      taskId,
+      runId,
+      address,
+      task,
+      ...(snapshot ? { snapshot } : {}),
+    };
+  };
+
+  const submit = (
+    specOrId: WorkflowSpec | string,
+    opts?: SubmitWorkflowOptions,
+  ): Promise<SubmitWorkflowResult> => submitInternal(specOrId, opts, false);
+
+  const submitNow = (
+    specOrId: WorkflowSpec | string,
+    opts?: SubmitWorkflowOptions,
+  ): Promise<SubmitWorkflowResult> => submitInternal(specOrId, opts, true);
+
+  const pollOnce = async (
+    taskId: string,
+    opts?: PollOnceOptions,
+  ): Promise<WorkflowTaskView | undefined> => {
+    await ensureStarted();
+    const task = await executor.pollOnce(taskId, opts);
+    if (!task) return undefined;
+    const runId = task.remoteId ?? `wf_${task.id}`;
+    const snapshot = await dagRunner.getRun(runId);
+    return {
+      task,
+      ...(snapshot ? { snapshot } : {}),
+    };
+  };
+
+  const sweepDueTasks = async (opts?: SweepDueTasksOptions): Promise<SweepDueTasksResult> => {
+    await ensureStarted();
+    return executor.sweepDueTasks(opts);
   };
 
   const getTask = async (taskId: string): Promise<WorkflowTaskView | undefined> => {
@@ -563,6 +644,13 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
     plan: dagRunner.plan,
     fillSlots: dagRunner.fillSlots,
     submit,
+    submitNow,
+    pollOnce,
+    sweepDueTasks,
+    startRun: dagRunner.startRun,
+    advanceRun: dagRunner.advanceRun,
+    sweepDueRuns: dagRunner.sweepDueRuns,
+    cancelRun: dagRunner.cancelRun,
 
     async submitByIntent(specOrId, opts): Promise<SubmitByIntentResult> {
       const spec = dagRunner.resolveSpec(specOrId);

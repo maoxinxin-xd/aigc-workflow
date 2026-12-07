@@ -30,8 +30,8 @@ function walk(file: string): void {
   if (visited.has(file)) return;
   visited.add(file);
   const rel = path.relative(process.cwd(), file);
-  if (/sqlite-store\.ts$|(^|\/)bundle\.ts$/.test(rel)) {
-    violations.push(`${rel} is Node-only and must not be reachable from portable entry points`);
+  if (/sqlite-store\.ts$|pg-store\.ts$|(^|\/)bundle\.ts$/.test(rel)) {
+    violations.push(`${rel} is server/Node-only and must not be reachable from portable entry points`);
     return;
   }
   const src = fs.readFileSync(file, "utf8");

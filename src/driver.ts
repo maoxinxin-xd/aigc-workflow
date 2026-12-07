@@ -18,6 +18,7 @@ import { workflowToTool, workflowToUiSchema, type WorkflowCatalog } from "./ai-c
 import { INTERNAL_DAG_RUNNER, type WorkflowDagRunner } from "./runner.js";
 import type {
   SlotInputValue,
+  WorkflowEngineMode,
   WorkflowEvent,
   WorkflowLlmAdapter,
   WorkflowRunSnapshot,
@@ -105,7 +106,13 @@ export interface WorkflowDriverOptions {
   /** 旁路实时事件监听，便于 SSE / WebSocket 按 runId 推送逐节点进度与 RouterEvent */
   onEvent?: (runId: string, event: WorkflowEvent, ctx: { taskId: string; workflowId: string }) => void;
   /**
-   * 当持久化存储中快照仍为 running，但当前进程内存里无活跃句柄时（典型为进程崩溃重启）：
+   * 驱动执行模式（默认 `"worker"`）：
+   * - `"worker"`：在进程内后台跑完整 DAG 并维护内存 `activeRuns`；
+   * - `"stateless"`：零内存状态，`submit()` 仅初始化快照并推进一步，`poll()` 每次调用 `advanceRun()` 单步推进，`cancel()` 直接通过 `cancelRun()` 级联中止。
+   */
+  mode?: WorkflowEngineMode;
+  /**
+   * 当持久化存储中快照仍为 running，但当前进程内存里无活跃句柄时（仅 `mode === "worker"` 生效）：
    * - true（默认）：立即上报 status="unknown"（错误码 WORKFLOW_ORPHANED），触发防双扣人工核对，不傻等到 deadlineMs；
    * - false：视为外部/多进程 worker 正在执行，继续正常轮询。
    */
@@ -591,6 +598,7 @@ export function createWorkflowDriver(opts: WorkflowDriverOptions): Driver {
     throw new Error("createWorkflowDriver requires an engine created by createWorkflowEngine()");
   }
   const { onEvent } = opts;
+  const mode: WorkflowEngineMode = opts.mode ?? "worker";
   const treatOrphanRunningAsUnknown = opts.treatOrphanRunningAsUnknown ?? true;
   const activeRuns = new Map<string, ActiveRunEntry>();
   /** 缓存尚未或无法落盘的终态兜底结果（例如引擎内部未捕获异常） */
@@ -816,8 +824,66 @@ export function createWorkflowDriver(opts: WorkflowDriverOptions): Driver {
           ? opts.consumeLlmOverride?.(rendered.llmOverrideId)
           : undefined;
 
-      // 3. 后台非阻塞启动 DAG，立刻返回 runId 作为 remoteId
+      // 3. 启动执行：stateless 模式单步非阻塞推进；worker 模式后台跑完完整 DAG
       const runId = opts.makeRunId ? opts.makeRunId(ctx) : `wf_${ctx.taskId}`;
+
+      if (mode === "stateless") {
+        let startRes;
+        try {
+          startRes = await dagRunner.startRun(spec, {
+            runId,
+            slots,
+            ...(ctx.scope ? { executionScope: ctx.scope } : {}),
+            ...(enabledCaps ? { enabledCapabilityIds: enabledCaps } : {}),
+            ...(llmOverride ? { llm: llmOverride } : {}),
+            ...(typeof rendered.resumeFrom === "string" && rendered.resumeFrom.trim()
+              ? { resumeFrom: rendered.resumeFrom }
+              : {}),
+            ...(typeof rendered.onlyNodeId === "string" && rendered.onlyNodeId.trim()
+              ? { onlyNodeId: rendered.onlyNodeId }
+              : {}),
+            ...(ackIds?.length ? { acknowledgeUnknownNodeIds: ackIds } : {}),
+            ...(typeof rendered.maxConcurrency === "number"
+              ? { maxConcurrency: rendered.maxConcurrency }
+              : {}),
+            signal: ctx.signal,
+            onEvent: (event) => {
+              onEvent?.(runId, event, { taskId: ctx.taskId, workflowId: spec.meta.id });
+            },
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          return {
+            kind: "rejected",
+            retry: false,
+            error: taskError("VALIDATION", ctx.redact(message), false),
+          };
+        }
+
+        if (startRes.status === "need_input") {
+          return {
+            kind: "rejected",
+            retry: false,
+            error: taskError(
+              "VALIDATION",
+              `Invalid workflow slots: ${startRes.errors.join("; ") || startRes.missing.map((m) => m.question).join("; ")}`,
+              false,
+              { details: { missing: startRes.missing, errors: startRes.errors } },
+            ),
+          };
+        }
+
+        const body = { runId, workflowId: spec.meta.id, status: startRes.snapshot.status };
+        return {
+          kind: "accepted",
+          reply: {
+            status: 202,
+            text: JSON.stringify(body),
+            json: body,
+          },
+        };
+      }
+
       const controller = new AbortController();
       let resolveDone!: () => void;
       const done = new Promise<void>((resolve) => {
@@ -923,6 +989,32 @@ export function createWorkflowDriver(opts: WorkflowDriverOptions): Driver {
       }
       const runId = rendered.runId;
 
+      if (mode === "stateless") {
+        const current = await dagRunner.getRun(runId);
+        const wfId = current?.workflowId ?? "";
+        const res = await dagRunner.advanceRun(runId, {
+          signal: ctx.signal,
+          onEvent: (event) => {
+            onEvent?.(runId, event, { taskId: ctx.taskId, workflowId: wfId });
+          },
+        });
+        if (!res.snapshot) {
+          return {
+            kind: "fatal",
+            error: taskError(
+              "REMOTE_TASK_FAILED",
+              `Workflow run "${runId}" was not found in WorkflowRunStore`,
+              true,
+            ),
+          };
+        }
+        const body = formatWorkflowPollBody(res.snapshot);
+        return {
+          kind: "reply",
+          reply: { status: 200, text: JSON.stringify(body), json: body },
+        };
+      }
+
       const crashed = crashedRuns.get(runId);
       if (crashed) {
         crashedRuns.delete(runId);
@@ -985,6 +1077,10 @@ export function createWorkflowDriver(opts: WorkflowDriverOptions): Driver {
         | undefined;
       if (!isPlainObject(rendered) || typeof rendered.runId !== "string" || !rendered.runId) {
         return false;
+      }
+      if (mode === "stateless") {
+        const cancelled = await dagRunner.cancelRun(rendered.runId);
+        return Boolean(cancelled);
       }
       const active = activeRuns.get(rendered.runId);
       if (!active) return false;

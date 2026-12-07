@@ -2,6 +2,18 @@
 
 All notable changes to `@miragari/aigc-workflow` will be documented in this file.
 
+## [0.5.0] - 2026-12-07
+
+### Added
+- **Stateless multi-instance single-step workflow advancement (`src/stateless.ts`, `src/engine.ts`, `src/driver.ts`, `src/runner.ts`)**:
+  - Added `startRun()`, `advanceRun()`, `sweepDueRuns()`, and `cancelRun()` for stateless multi-pod / serverless deployments (e.g., CloudRun + PostgreSQL + Cron).
+  - `WorkflowRunSnapshot` persists `version` (optimistic CAS lock), `leaseUntil` (short multi-pod lease), `nextPollAt`, `specSnapshot`, and non-secret `runConfig`; `NodeRunState` adds `submitting?: boolean` with strict crash-recovery anti-double-billing guard (`SUBMISSION_UNCERTAIN_CRASH` → `unknown`, never re-submitting uncertain upstream calls).
+  - `WorkflowRunStore` adds optional `compareAndSaveRun(snapshot, expectedVersion)` and `listDueRuns(now, limit)` (implemented in `MemoryRunStore`, `SqliteWorkflowStore`, and `PgWorkflowStore`).
+  - Added `WorkflowEngineOptions.mode?: "worker" | "stateless"`, `leaseMs`, and `defaultPollIntervalMs`; in `"stateless"` mode, the outer `Executor` and `x-workflow` driver advance runs without in-memory `activeRuns` handles and expose `submitNow()`, `pollOnce()`, and `sweepDueTasks()`.
+- **PostgreSQL store (`src/pg-store.ts`, sub-export `@miragari/aigc-workflow/pg`)**:
+  - Zero-dependency duck-typed `PgWorkflowStore` (also exported as `PgWorkflowRunStore`) implementing both `WorkflowRunStore` and `WorkflowLibraryStore`, with atomic SQL CAS, JSONB `execution_scope` filtering, partial index on running due runs, and real PostgreSQL integration tests (`npm run test:pg`).
+  - Updated `scripts/check-portable.ts` to keep `.`, `./driver`, and `./llm` strictly free of Node/server-only modules.
+
 ## [0.4.0] - 2026-12-07
 
 ### Added

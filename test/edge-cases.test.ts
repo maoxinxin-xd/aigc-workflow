@@ -81,6 +81,11 @@ function makeFakeRouter(onRun: (req: Parameters<AigcRouter["run"]>[0]) => Promis
     dispatch: async () => {
       throw new Error("unused");
     },
+    dispatchReplay: async () => {
+      throw new Error("unused");
+    },
+    pollTask: async () => undefined,
+    cancelTask: async () => undefined,
     run: onRun,
     replay: async () => {
       throw new Error("unused");
