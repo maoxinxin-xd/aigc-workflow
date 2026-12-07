@@ -1,6 +1,6 @@
 {
   "name": "@miragari/aigc-workflow",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "AI-First 多步 AIGC 工作流引擎：统一 WorkflowSpec JSON 协议、一句话动态规划与改图、DAG 并发调度、节点签名缓存、unknown 防双扣熔断，以及面向 Agent/插件的插槽契约与自动填槽。AI-First multi-step AIGC workflow engine with DAG execution, content-hashed caching, unknown-submission guard, and agent-ready slot contracts.",
   "license": "MIT",
   "type": "module",
