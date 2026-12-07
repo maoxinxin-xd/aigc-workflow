@@ -11,6 +11,7 @@ export {
   type WorkflowTaskView,
 } from "./engine.js";
 export { pinNodeFromSnapshot } from "./runner.js";
+export { composeWorkflowHooks } from "./hooks.js";
 export type {
   AdvanceRunOptions,
   AdvanceRunResult,
@@ -132,10 +133,13 @@ export {
   type WorkflowVisionInvokeInput,
 } from "./llm/index.js";
 export type {
+  AfterNodeContext,
   ArtifactExtractorFn,
   AssetBinding,
   AssetPersistContext,
   AssetStore,
+  BeforeNodeContext,
+  BeforeNodeDecision,
   ConstantKind,
   EndNode,
   GenerateNode,
@@ -150,6 +154,7 @@ export type {
   PinnedGenerateConfig,
   PlanAttemptTrace,
   ResolvedSlotValue,
+  RunFinishedContext,
   SlotConstraints,
   SlotInputValue,
   SlotKind,
@@ -164,6 +169,7 @@ export type {
   WorkflowEngineOptions,
   WorkflowEvent,
   WorkflowExample,
+  WorkflowHooks,
   WorkflowLibraryStore,
   WorkflowMediaKind,
   WorkflowMeta,
@@ -177,5 +183,6 @@ export type {
   WorkflowRunStore,
   WorkflowSlot,
   WorkflowSpec,
+  WorkflowSpecResolver,
   WorkflowUiMetadata,
 } from "./types.js";

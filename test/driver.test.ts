@@ -556,6 +556,7 @@ describe("x-workflow driver & workflowToCapability compiler", () => {
     const def = workflowToCapability(spec, { poll: { intervalMs: 15, maxIntervalMs: 30 } });
     const pollRes = await driver.poll!(def.execution as Record<string, unknown>, {
       taskId: "orphan-task-1",
+      capabilityId: def.id,
       policy: {
         submitTimeoutMs: 60_000,
         pollTimeoutMs: 30_000,

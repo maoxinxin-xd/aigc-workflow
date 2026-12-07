@@ -346,6 +346,7 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
       createWorkflowDriver({
         dagRunner,
         mode,
+        resolveWorkflow: (wfId) => dagRunner.resolveSpecAsync(wfId).catch(() => undefined),
         treatOrphanRunningAsUnknown: engineOpts.treatOrphanRunningAsUnknown ?? true,
         consumeLlmOverride: (id) => {
           const found = llmOverrides.get(id);
@@ -443,7 +444,9 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
 
     let llmOverrideId: string | undefined;
     if (canUseRegisteredCapability) {
-      const spec = dagRunner.resolveSpec(specOrId);
+      const spec = await dagRunner.resolveSpecAsync(specOrId, {
+        ...(opts.executionScope ? { executionScope: opts.executionScope } : {}),
+      });
       let capId = registeredCapIds.get(spec.meta.id);
       if (!capId) {
         const def = registerWorkflow(spec);
@@ -465,7 +468,9 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
         params.acknowledgeUnknownNodeIds = opts.acknowledgeUnknownNodeIds;
       }
     } else {
-      const spec = dagRunner.resolveSpec(specOrId);
+      const spec = await dagRunner.resolveSpecAsync(specOrId, {
+        ...(opts.executionScope ? { executionScope: opts.executionScope } : {}),
+      });
       address = `wf.execute#${isResume ? "resume" : "run"}`;
       if (opts.llm) {
         llmOverrideId = crypto.randomUUID();
@@ -653,7 +658,9 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
     cancelRun: dagRunner.cancelRun,
 
     async submitByIntent(specOrId, opts): Promise<SubmitByIntentResult> {
-      const spec = dagRunner.resolveSpec(specOrId);
+      const spec = await dagRunner.resolveSpecAsync(specOrId, {
+        ...(opts.executionScope ? { executionScope: opts.executionScope } : {}),
+      });
       const fill = await dagRunner.fillSlots(spec, {
         intent: opts.intent,
         assets: opts.assets,

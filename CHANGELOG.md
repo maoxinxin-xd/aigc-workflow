@@ -2,6 +2,17 @@
 
 All notable changes to `@miragari/aigc-workflow` will be documented in this file.
 
+## [0.6.0] - 2026-12-07
+
+### Added
+- **Workflow lifecycle hooks (`src/hooks.ts`, `src/runner.ts`, `src/stateless.ts`, `src/engine.ts`)**:
+  - Added `WorkflowEngineOptions.hooks?: WorkflowHooks | WorkflowHooks[]` and exported `composeWorkflowHooks()` alongside types `BeforeNodeContext`, `BeforeNodeDecision`, `AfterNodeContext`, `RunFinishedContext`, `WorkflowHooks`.
+  - `beforeNode`: runs before executing each `llm` or `generate` node (in both `worker` and `stateless` modes), supporting budget/policy `abort`, cache/mock `skipWithOutput`, per-node `llm` override, and per-node `executionScopePatch` (propagating down through `aigc-router.beforeDispatch` and `async-exec.transformRequest`).
+  - `afterNode`: fires after each node completes/fails/skips (exception-isolated) for metrics, billing, and observability.
+  - `onRunFinished`: fires once when a run reaches terminal state (`succeeded` / `failed` / `cancelled` / `unknown`); in `stateless` mode, strictly gated on winning the optimistic CAS terminal write so multi-pod instances never duplicate billing or webhooks.
+- **Async spec resolution for stateless multi-pod deployments (`src/engine.ts`)**:
+  - Added `WorkflowEngineOptions.libraryStore?: WorkflowLibraryStore` and `WorkflowEngineOptions.resolveSpec?: WorkflowSpecResolver` (priority: in-memory `catalog > resolveSpec > libraryStore`), allowing stateless pods to resolve workflow specs dynamically from PostgreSQL/SQLite/remote stores without preloading all workflows into memory.
+
 ## [0.5.0] - 2026-12-07
 
 ### Added

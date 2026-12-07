@@ -3,6 +3,7 @@ import type { TaskScope } from "@miragari/async-exec/core";
 import { fillSlots, WorkflowCatalog, type FillSlotsResult } from "./ai-contract.js";
 import { ArtifactExtractorRegistry, PassthroughAssetStore } from "./artifact.js";
 import { splitCapabilityAddress } from "./bundle-core.js";
+import { normalizeWorkflowHooks, safeAfterNode, safeRunFinished } from "./hooks.js";
 import { planWorkflow, type PlanWorkflowOptions, type PlanWorkflowResult } from "./planner.js";
 import {
   interpolateTemplate,
@@ -123,6 +124,10 @@ export interface WorkflowDagRunner {
   readonly catalog: WorkflowCatalog;
   readonly extractors: ArtifactExtractorRegistry;
   resolveSpec(specOrId: WorkflowSpec | string): WorkflowSpec;
+  resolveSpecAsync(
+    specOrId: WorkflowSpec | string,
+    ctx?: { executionScope?: TaskScope },
+  ): Promise<WorkflowSpec>;
   plan(
     opts: Omit<PlanWorkflowOptions, "llm" | "capabilityCatalog"> &
       Partial<Pick<PlanWorkflowOptions, "llm" | "capabilityCatalog">>,
@@ -152,6 +157,7 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
   const runStore = engineOpts.runStore ?? new MemoryRunStore();
   const assetStore = engineOpts.assetStore ?? new PassthroughAssetStore();
   const extractors = new ArtifactExtractorRegistry(engineOpts.artifactExtractors);
+  const hooks = normalizeWorkflowHooks(engineOpts.hooks);
   const defaultMaxConcurrency = Math.max(1, engineOpts.maxConcurrency ?? 4);
 
   const resolveSpec = (specOrId: WorkflowSpec | string): WorkflowSpec => {
@@ -161,6 +167,24 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
       return found;
     }
     return specOrId;
+  };
+
+  const resolveSpecAsync = async (
+    specOrId: WorkflowSpec | string,
+    ctx?: { executionScope?: TaskScope },
+  ): Promise<WorkflowSpec> => {
+    if (typeof specOrId !== "string") return specOrId;
+    const inMem = catalog.get(specOrId);
+    if (inMem) return inMem;
+    if (engineOpts.resolveSpec) {
+      const resolved = await engineOpts.resolveSpec(specOrId, ctx);
+      if (resolved) return resolved;
+    }
+    if (engineOpts.libraryStore) {
+      const stored = await engineOpts.libraryStore.getWorkflow(specOrId);
+      if (stored) return stored;
+    }
+    throw new Error(`未在 WorkflowCatalog / libraryStore 中找到工作流：「${specOrId}」`);
   };
 
   async function executeLlmNode(
@@ -480,7 +504,9 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
     specOrId: WorkflowSpec | string,
     opts: DagRunOptions = {},
   ): Promise<DagRunResult> {
-    const spec = resolveSpec(specOrId);
+    const spec = await resolveSpecAsync(specOrId, {
+      ...(opts.executionScope ? { executionScope: opts.executionScope } : {}),
+    });
     const validation = validateWorkflowSpec(spec);
     if (!validation.valid || !validation.graph) {
       throw new Error(`工作流静态校验失败：\n- ${validation.issues.join("\n- ")}`);
@@ -677,6 +703,13 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
           state.durationMs = state.finishedAt - t0;
           opts.onEvent?.({ type: "node_done", nodeId: node.id, state: structuredClone(state) });
           await persist();
+          await safeAfterNode(hooks, {
+            runId,
+            workflowId: spec.meta.id,
+            node,
+            state: structuredClone(state),
+            ...(effectiveScope ? { executionScope: effectiveScope } : {}),
+          });
           return;
         }
 
@@ -691,11 +724,75 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
           state.durationMs = state.finishedAt - t0;
           opts.onEvent?.({ type: "node_done", nodeId: node.id, state: structuredClone(state) });
           await persist();
+          await safeAfterNode(hooks, {
+            runId,
+            workflowId: spec.meta.id,
+            node,
+            state: structuredClone(state),
+            ...(effectiveScope ? { executionScope: effectiveScope } : {}),
+          });
           return;
         }
 
+        let nodeExecScope = effectiveScope;
+        let nodeLlm = opts.llm;
+        if (hooks.beforeNode) {
+          const dec = await hooks.beforeNode({
+            runId,
+            workflowId: spec.meta.id,
+            node,
+            ...(effectiveScope ? { executionScope: effectiveScope } : {}),
+            resolvedSlots,
+            snapshot: structuredClone(snapshot),
+          });
+          if (dec?.abort) {
+            state.status = "failed";
+            state.finishedAt = Date.now();
+            state.durationMs = state.finishedAt - t0;
+            state.error = { code: dec.abort.code, message: dec.abort.message };
+            if (!haltStatus) {
+              haltStatus = "failed";
+              haltError = { code: dec.abort.code, message: dec.abort.message, nodeId: node.id };
+            }
+            opts.onEvent?.({ type: "node_failed", nodeId: node.id, state: structuredClone(state) });
+            internalAbort.abort(new Error(dec.abort.message));
+            await persist();
+            await safeAfterNode(hooks, {
+              runId,
+              workflowId: spec.meta.id,
+              node,
+              state: structuredClone(state),
+              ...(effectiveScope ? { executionScope: effectiveScope } : {}),
+            });
+            return;
+          }
+          if (dec?.skipWithOutput) {
+            nodeOutputs.set(node.id, dec.skipWithOutput);
+            state.output = dec.skipWithOutput;
+            state.status = "succeeded";
+            state.finishedAt = Date.now();
+            state.durationMs = state.finishedAt - t0;
+            opts.onEvent?.({ type: "node_done", nodeId: node.id, state: structuredClone(state) });
+            await persist();
+            await safeAfterNode(hooks, {
+              runId,
+              workflowId: spec.meta.id,
+              node,
+              state: structuredClone(state),
+              ...(effectiveScope ? { executionScope: effectiveScope } : {}),
+            });
+            return;
+          }
+          if (dec?.executionScopePatch) {
+            nodeExecScope = { ...(effectiveScope ?? {}), ...dec.executionScopePatch };
+          }
+          if (dec?.llm) {
+            nodeLlm = dec.llm;
+          }
+        }
+
         if (node.type === "llm") {
-          const res = await executeLlmNode(node, ctx, internalAbort.signal, opts.llm);
+          const res = await executeLlmNode(node, ctx, internalAbort.signal, nodeLlm);
           nodeOutputs.set(node.id, res.output);
           state.output = res.output;
           state.llmUsage = res.usage;
@@ -710,6 +807,13 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
           });
           opts.onEvent?.({ type: "node_done", nodeId: node.id, state: structuredClone(state) });
           await persist();
+          await safeAfterNode(hooks, {
+            runId,
+            workflowId: spec.meta.id,
+            node,
+            state: structuredClone(state),
+            ...(nodeExecScope ? { executionScope: nodeExecScope } : {}),
+          });
           return;
         }
 
@@ -722,9 +826,9 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
           internalAbort.signal,
           opts.onEvent,
           {
-            ...(effectiveScope ? { executionScope: effectiveScope } : {}),
+            ...(nodeExecScope ? { executionScope: nodeExecScope } : {}),
             ...(opts.enabledCapabilityIds ? { enabledCapabilityIds: opts.enabledCapabilityIds } : {}),
-            ...(opts.llm ? { llm: opts.llm } : {}),
+            ...(nodeLlm ? { llm: nodeLlm } : {}),
           },
         );
         state.address = genRes.address;
@@ -741,6 +845,13 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
           state.status = "succeeded";
           opts.onEvent?.({ type: "node_done", nodeId: node.id, state: structuredClone(state) });
           await persist();
+          await safeAfterNode(hooks, {
+            runId,
+            workflowId: spec.meta.id,
+            node,
+            state: structuredClone(state),
+            ...(nodeExecScope ? { executionScope: nodeExecScope } : {}),
+          });
           return;
         }
 
@@ -757,6 +868,13 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
           opts.onEvent?.({ type: "node_unknown", nodeId: node.id, state: structuredClone(state) });
           internalAbort.abort(new Error("遇到 unknown 节点，触发防双扣熔断"));
           await persist();
+          await safeAfterNode(hooks, {
+            runId,
+            workflowId: spec.meta.id,
+            node,
+            state: structuredClone(state),
+            ...(nodeExecScope ? { executionScope: nodeExecScope } : {}),
+          });
           return;
         }
 
@@ -773,6 +891,13 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
         opts.onEvent?.({ type: "node_failed", nodeId: node.id, state: structuredClone(state) });
         internalAbort.abort(new Error(state.error?.message ?? "节点执行失败"));
         await persist();
+        await safeAfterNode(hooks, {
+          runId,
+          workflowId: spec.meta.id,
+          node,
+          state: structuredClone(state),
+          ...(nodeExecScope ? { executionScope: nodeExecScope } : {}),
+        });
       } catch (err) {
         state.finishedAt = Date.now();
         state.durationMs = state.finishedAt - t0;
@@ -864,11 +989,18 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
 
     snapshot.finishedAt = Date.now();
     await persist();
-    opts.onEvent?.({ type: "run_done", snapshot: structuredClone(snapshot) });
+    const finalSnap = structuredClone(snapshot);
+    opts.onEvent?.({ type: "run_done", snapshot: finalSnap });
+    await safeRunFinished(hooks, {
+      runId,
+      workflowId: spec.meta.id,
+      snapshot: finalSnap,
+      reason: snapshot.status === "paused" ? "cancel" : "finish",
+    });
 
     return {
       status: snapshot.status as "succeeded" | "failed" | "unknown" | "paused",
-      snapshot: structuredClone(snapshot),
+      snapshot: finalSnap,
     };
   }
 
@@ -878,8 +1010,9 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
     runStore,
     assetStore,
     extractors,
+    hooks,
     defaultMaxConcurrency,
-    resolveSpec,
+    resolveSpecAsync,
     executeLlmNode,
     checkCatalogAvailability,
   });
@@ -888,6 +1021,7 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
     catalog,
     extractors,
     resolveSpec,
+    resolveSpecAsync,
 
     async plan(opts) {
       return planWorkflow({
@@ -898,7 +1032,7 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
     },
 
     async fillSlots(specOrId, opts) {
-      const spec = resolveSpec(specOrId);
+      const spec = await resolveSpecAsync(specOrId);
       return fillSlots({
         spec,
         llm: opts.llm ?? engineOpts.llm,

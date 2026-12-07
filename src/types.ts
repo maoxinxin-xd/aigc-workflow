@@ -420,6 +420,56 @@ export interface WorkflowLibraryStore {
   deleteWorkflow(workflowId: string): Promise<void> | void;
 }
 
+/** 异步按 workflowId 解析固化工作流定义（用于无状态多实例按需从数据库/远端加载租户私有模板） */
+export type WorkflowSpecResolver = (
+  workflowId: string,
+  ctx?: { executionScope?: TaskScope },
+) => Promise<WorkflowSpec | undefined> | WorkflowSpec | undefined;
+
+export interface BeforeNodeContext {
+  runId: string;
+  workflowId: string;
+  node: LlmNode | GenerateNode;
+  executionScope?: TaskScope;
+  resolvedSlots: Record<string, ResolvedSlotValue>;
+  snapshot: WorkflowRunSnapshot;
+}
+
+export interface BeforeNodeDecision {
+  /** 中止本次节点及工作流运行（保留已完成上游缓存，不调用 LLM/上游生图） */
+  abort?: { code: string; message: string };
+  /** 直接跳过节点执行并以此产出标记为 succeeded（如外部缓存命中或审核替代） */
+  skipWithOutput?: NodeOutput;
+  /** 覆盖当前节点使用的 LLM（适用于按节点切换推理/轻量模型） */
+  llm?: WorkflowLlmAdapter;
+  /** 追加合并至本节点 generate 派发的 executionScope（不污染全局快照 scope） */
+  executionScopePatch?: TaskScope;
+}
+
+export interface AfterNodeContext {
+  runId: string;
+  workflowId: string;
+  node: WorkflowNode;
+  state: NodeRunState;
+  executionScope?: TaskScope;
+}
+
+export interface RunFinishedContext {
+  runId: string;
+  workflowId: string;
+  snapshot: WorkflowRunSnapshot;
+  reason: "finish" | "cancel" | "unknown_guard";
+}
+
+/** 可组合的工作流生命周期插件钩子（节点预算熔断、内容合规拦截、成本统计、Cron 终态 Webhook） */
+export interface WorkflowHooks {
+  beforeNode?(
+    ctx: BeforeNodeContext,
+  ): Promise<BeforeNodeDecision | void> | BeforeNodeDecision | void;
+  afterNode?(ctx: AfterNodeContext): Promise<void> | void;
+  onRunFinished?(ctx: RunFinishedContext): Promise<void> | void;
+}
+
 export type WorkflowEngineMode = "worker" | "stateless";
 
 export interface WorkflowEngineOptions {
@@ -439,6 +489,12 @@ export interface WorkflowEngineOptions {
   llm: WorkflowLlmAdapter;
   /** 可选运行快照存储（默认 MemoryRunStore） */
   runStore?: WorkflowRunStore;
+  /** 可选固化工作流模板库（当内存 catalog 未命中 workflowId 时自动异步回源加载） */
+  libraryStore?: WorkflowLibraryStore;
+  /** 可选自定义异步模板解析器（优先级：catalog > resolveSpec > libraryStore） */
+  resolveSpec?: WorkflowSpecResolver;
+  /** 可选工作流生命周期钩子（单个或按顺序执行的链）：beforeNode / afterNode / onRunFinished */
+  hooks?: WorkflowHooks | WorkflowHooks[];
   /** 可选外层 async-exec 任务存储（默认 MemoryStore；生产可传 async-exec/sqlite 或 async-exec/pg，严禁与内层 router 的 Executor 共享同一 Store 实例） */
   taskStore?: Store;
   /** 可选资产转存器（默认直通） */

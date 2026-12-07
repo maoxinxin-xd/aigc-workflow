@@ -3,6 +3,7 @@ import type { Task, TaskScope } from "@miragari/async-exec/core";
 import type { WorkflowCatalog } from "./ai-contract.js";
 import type { ArtifactExtractorRegistry } from "./artifact.js";
 import { splitCapabilityAddress } from "./bundle-core.js";
+import { safeAfterNode, safeRunFinished } from "./hooks.js";
 import {
   extractRefs,
   interpolateTemplate,
@@ -23,6 +24,7 @@ import type {
   WorkflowAsset,
   WorkflowEngineOptions,
   WorkflowEvent,
+  WorkflowHooks,
   WorkflowLlmAdapter,
   WorkflowMediaKind,
   WorkflowNode,
@@ -357,8 +359,12 @@ export interface StatelessControllerDeps {
   runStore: WorkflowRunStore;
   assetStore: AssetStore;
   extractors: ArtifactExtractorRegistry;
+  hooks: WorkflowHooks;
   defaultMaxConcurrency: number;
-  resolveSpec: (specOrId: WorkflowSpec | string) => WorkflowSpec;
+  resolveSpecAsync: (
+    specOrId: WorkflowSpec | string,
+    ctx?: { executionScope?: TaskScope },
+  ) => Promise<WorkflowSpec>;
   executeLlmNode: (
     node: LlmNode,
     ctx: RuntimeRefContext,
@@ -387,8 +393,9 @@ export function createStatelessController(
     runStore,
     assetStore,
     extractors,
+    hooks,
     defaultMaxConcurrency,
-    resolveSpec,
+    resolveSpecAsync,
     executeLlmNode,
     checkCatalogAvailability,
   } = deps;
@@ -496,10 +503,19 @@ export function createStatelessController(
           st.status = finalStatus === "paused" ? "paused" : "skipped";
         }
       }
-      await checkpoint(false);
-      opts.onEvent?.({ type: "run_done", snapshot: structuredClone(snapshot) });
+      const savedFinal = await checkpoint(false);
+      const snapCopy = structuredClone(snapshot);
+      opts.onEvent?.({ type: "run_done", snapshot: snapCopy });
+      if (savedFinal) {
+        await safeRunFinished(hooks, {
+          runId,
+          workflowId: snapshot.workflowId,
+          snapshot: snapCopy,
+          reason: finalStatus === "paused" ? "cancel" : "finish",
+        });
+      }
       return {
-        snapshot: structuredClone(snapshot),
+        snapshot: snapCopy,
         advanced: true,
         completedNodes,
         dispatchedNodes,
@@ -507,8 +523,13 @@ export function createStatelessController(
     };
 
     try {
-      // Step 2: 恢复图快照与运行上下文
-      const spec = snapshot.specSnapshot ?? catalog.get(snapshot.workflowId);
+      // Step 2: 恢复图快照与运行上下文（缺失 specSnapshot 时回源 resolveSpecAsync）
+      const spec =
+        snapshot.specSnapshot ??
+        catalog.get(snapshot.workflowId) ??
+        (await resolveSpecAsync(snapshot.workflowId, {
+          ...(snapshot.executionScope ? { executionScope: snapshot.executionScope } : {}),
+        }).catch(() => undefined));
       if (!spec) {
         return await finalizeAndReturn("failed", {
           code: "SPEC_NOT_FOUND",
@@ -645,6 +666,13 @@ export function createStatelessController(
             nodeOutputs.set(node.id, output);
             completedNodes.push(node.id);
             opts.onEvent?.({ type: "node_done", nodeId: node.id, state: structuredClone(state) });
+            await safeAfterNode(hooks, {
+              runId,
+              workflowId: spec.meta.id,
+              node,
+              state: structuredClone(state),
+              ...(snapshot.executionScope ? { executionScope: snapshot.executionScope } : {}),
+            });
             continue;
           }
 
@@ -660,6 +688,13 @@ export function createStatelessController(
                 "上游执行状态不明（可能已扣费），已熔断工作流并保留 taskId，禁止自动重提交",
             };
             opts.onEvent?.({ type: "node_unknown", nodeId: node.id, state: structuredClone(state) });
+            await safeAfterNode(hooks, {
+              runId,
+              workflowId: spec.meta.id,
+              node,
+              state: structuredClone(state),
+              ...(snapshot.executionScope ? { executionScope: snapshot.executionScope } : {}),
+            });
             halt = {
               status: "unknown",
               error: {
@@ -680,6 +715,13 @@ export function createStatelessController(
               message: task.error?.message ?? `节点「${node.title}」执行失败（${task.status}）`,
             };
             opts.onEvent?.({ type: "node_failed", nodeId: node.id, state: structuredClone(state) });
+            await safeAfterNode(hooks, {
+              runId,
+              workflowId: spec.meta.id,
+              node,
+              state: structuredClone(state),
+              ...(snapshot.executionScope ? { executionScope: snapshot.executionScope } : {}),
+            });
             if (!halt || halt.status !== "unknown") {
               halt = {
                 status: "failed",
@@ -771,6 +813,13 @@ export function createStatelessController(
             completedNodes.push(node.id);
             progressedSync = true;
             opts.onEvent?.({ type: "node_done", nodeId: node.id, state: structuredClone(state) });
+            await safeAfterNode(hooks, {
+              runId,
+              workflowId: spec.meta.id,
+              node,
+              state: structuredClone(state),
+              ...(snapshot.executionScope ? { executionScope: snapshot.executionScope } : {}),
+            });
           }
 
           // 5b) 就绪 llm 节点（按并发槽与步数上限并发执行）
@@ -781,92 +830,164 @@ export function createStatelessController(
           if (readyLlms.length > 0 && stepsTaken < maxSteps) {
             const slotsAvail = Math.max(1, maxConc - inFlightCountNow());
             const budget = Math.min(readyLlms.length, slotsAvail, maxSteps - stepsTaken);
-            const batch = readyLlms.slice(0, budget);
-            for (const node of batch) {
+            const candidateBatch = readyLlms.slice(0, budget);
+            const toRunBatch: Array<{ node: LlmNode; llmOverride?: WorkflowLlmAdapter }> = [];
+
+            for (const node of candidateBatch) {
               const st = snapshot.nodes[node.id];
-              st.status = "running";
-              st.startedAt = Date.now();
+              const t0 = Date.now();
+              st.startedAt = t0;
               opts.onEvent?.({
                 type: "node_start",
                 nodeId: node.id,
                 nodeType: "llm",
                 title: node.title,
               });
-            }
-            const ok = await checkpoint(true);
-            if (!ok) {
-              return {
-                snapshot: (await runStore.getRun(runId)) ?? snapshot,
-                advanced: true,
-                completedNodes,
-                dispatchedNodes,
-              };
-            }
-
-            const llmResults = await Promise.all(
-              batch.map(async (node) => {
-                try {
-                  const res = await executeLlmNode(node, ctx, stepAbort.signal, opts.llm);
-                  return { node, ok: true as const, res };
-                } catch (err) {
-                  return { node, ok: false as const, err };
+              if (hooks.beforeNode) {
+                const dec = await hooks.beforeNode({
+                  runId,
+                  workflowId: spec.meta.id,
+                  node,
+                  ...(snapshot.executionScope ? { executionScope: snapshot.executionScope } : {}),
+                  resolvedSlots: snapshot.resolvedSlots,
+                  snapshot: structuredClone(snapshot),
+                });
+                if (dec?.abort) {
+                  st.status = "failed";
+                  st.finishedAt = Date.now();
+                  st.durationMs = st.finishedAt - t0;
+                  st.error = { code: dec.abort.code, message: dec.abort.message };
+                  opts.onEvent?.({ type: "node_failed", nodeId: node.id, state: structuredClone(st) });
+                  await safeAfterNode(hooks, {
+                    runId,
+                    workflowId: spec.meta.id,
+                    node,
+                    state: structuredClone(st),
+                    ...(snapshot.executionScope ? { executionScope: snapshot.executionScope } : {}),
+                  });
+                  return await finalizeAndReturn("failed", {
+                    code: dec.abort.code,
+                    nodeId: node.id,
+                    message: dec.abort.message,
+                  });
                 }
-              }),
-            );
-
-            let llmFail: NonNullable<WorkflowRunSnapshot["error"]> | null = null;
-            let llmAborted = false;
-            for (const item of llmResults) {
-              const state = snapshot.nodes[item.node.id];
-              state.finishedAt = Date.now();
-              if (state.startedAt !== undefined) {
-                state.durationMs = state.finishedAt - state.startedAt;
-              }
-              stepsTaken += 1;
-              if (item.ok) {
-                nodeOutputs.set(item.node.id, item.res.output);
-                state.output = item.res.output;
-                state.llmUsage = item.res.usage;
-                state.status = "succeeded";
-                completedNodes.push(item.node.id);
-                progressedSync = true;
-                opts.onEvent?.({
-                  type: "llm_node_done",
-                  nodeId: item.node.id,
-                  usage: item.res.usage,
-                  fields: item.res.output.fields ? Object.keys(item.res.output.fields) : undefined,
-                });
-                opts.onEvent?.({
-                  type: "node_done",
-                  nodeId: item.node.id,
-                  state: structuredClone(state),
-                });
-              } else if (isAbortError(item.err) || stepAbort.signal.aborted) {
-                state.status = "paused";
-                llmAborted = true;
+                if (dec?.skipWithOutput) {
+                  nodeOutputs.set(node.id, dec.skipWithOutput);
+                  st.output = dec.skipWithOutput;
+                  st.status = "succeeded";
+                  st.finishedAt = Date.now();
+                  st.durationMs = st.finishedAt - t0;
+                  completedNodes.push(node.id);
+                  progressedSync = true;
+                  stepsTaken += 1;
+                  opts.onEvent?.({ type: "node_done", nodeId: node.id, state: structuredClone(st) });
+                  await safeAfterNode(hooks, {
+                    runId,
+                    workflowId: spec.meta.id,
+                    node,
+                    state: structuredClone(st),
+                    ...(snapshot.executionScope ? { executionScope: snapshot.executionScope } : {}),
+                  });
+                  continue;
+                }
+                st.status = "running";
+                toRunBatch.push({ node, llmOverride: dec?.llm ?? opts.llm });
               } else {
-                state.status = "failed";
-                state.error = { code: "NODE_EXCEPTION", message: messageOf(item.err) };
-                opts.onEvent?.({
-                  type: "node_failed",
-                  nodeId: item.node.id,
-                  state: structuredClone(state),
-                });
-                if (!llmFail) {
-                  llmFail = {
-                    code: "NODE_EXCEPTION",
-                    nodeId: item.node.id,
-                    message: state.error.message,
-                  };
-                }
+                st.status = "running";
+                toRunBatch.push({ node, llmOverride: opts.llm });
               }
             }
 
-            if (llmFail) {
-              return await finalizeAndReturn("failed", llmFail);
-            }
-            if (llmAborted) {
-              return await finalizeAndReturn("paused");
+            if (toRunBatch.length > 0) {
+              const ok = await checkpoint(true);
+              if (!ok) {
+                return {
+                  snapshot: (await runStore.getRun(runId)) ?? snapshot,
+                  advanced: true,
+                  completedNodes,
+                  dispatchedNodes,
+                };
+              }
+
+              const llmResults = await Promise.all(
+                toRunBatch.map(async ({ node, llmOverride }) => {
+                  try {
+                    const res = await executeLlmNode(node, ctx, stepAbort.signal, llmOverride);
+                    return { node, ok: true as const, res };
+                  } catch (err) {
+                    return { node, ok: false as const, err };
+                  }
+                }),
+              );
+
+              let llmFail: NonNullable<WorkflowRunSnapshot["error"]> | null = null;
+              let llmAborted = false;
+              for (const item of llmResults) {
+                const state = snapshot.nodes[item.node.id];
+                state.finishedAt = Date.now();
+                if (state.startedAt !== undefined) {
+                  state.durationMs = state.finishedAt - state.startedAt;
+                }
+                stepsTaken += 1;
+                if (item.ok) {
+                  nodeOutputs.set(item.node.id, item.res.output);
+                  state.output = item.res.output;
+                  state.llmUsage = item.res.usage;
+                  state.status = "succeeded";
+                  completedNodes.push(item.node.id);
+                  progressedSync = true;
+                  opts.onEvent?.({
+                    type: "llm_node_done",
+                    nodeId: item.node.id,
+                    usage: item.res.usage,
+                    fields: item.res.output.fields ? Object.keys(item.res.output.fields) : undefined,
+                  });
+                  opts.onEvent?.({
+                    type: "node_done",
+                    nodeId: item.node.id,
+                    state: structuredClone(state),
+                  });
+                  await safeAfterNode(hooks, {
+                    runId,
+                    workflowId: spec.meta.id,
+                    node: item.node,
+                    state: structuredClone(state),
+                    ...(snapshot.executionScope ? { executionScope: snapshot.executionScope } : {}),
+                  });
+                } else if (isAbortError(item.err) || stepAbort.signal.aborted) {
+                  state.status = "paused";
+                  llmAborted = true;
+                } else {
+                  state.status = "failed";
+                  state.error = { code: "NODE_EXCEPTION", message: messageOf(item.err) };
+                  opts.onEvent?.({
+                    type: "node_failed",
+                    nodeId: item.node.id,
+                    state: structuredClone(state),
+                  });
+                  await safeAfterNode(hooks, {
+                    runId,
+                    workflowId: spec.meta.id,
+                    node: item.node,
+                    state: structuredClone(state),
+                    ...(snapshot.executionScope ? { executionScope: snapshot.executionScope } : {}),
+                  });
+                  if (!llmFail) {
+                    llmFail = {
+                      code: "NODE_EXCEPTION",
+                      nodeId: item.node.id,
+                      message: state.error.message,
+                    };
+                  }
+                }
+              }
+
+              if (llmFail) {
+                return await finalizeAndReturn("failed", llmFail);
+              }
+              if (llmAborted) {
+                return await finalizeAndReturn("paused");
+              }
             }
             const okAfterLlm = await checkpoint(true);
             if (!okAfterLlm) {
@@ -898,6 +1019,80 @@ export function createStatelessController(
                 nodeType: "generate",
                 title: node.title,
               });
+
+              let nodeExecScope = snapshot.executionScope;
+              let nodeLlm = opts.llm;
+              if (hooks.beforeNode) {
+                const dec = await hooks.beforeNode({
+                  runId,
+                  workflowId: spec.meta.id,
+                  node,
+                  ...(snapshot.executionScope ? { executionScope: snapshot.executionScope } : {}),
+                  resolvedSlots: snapshot.resolvedSlots,
+                  snapshot: structuredClone(snapshot),
+                });
+                if (dec?.abort) {
+                  state.status = "failed";
+                  state.finishedAt = Date.now();
+                  state.durationMs = state.finishedAt - t0;
+                  state.error = { code: dec.abort.code, message: dec.abort.message };
+                  opts.onEvent?.({
+                    type: "node_failed",
+                    nodeId: node.id,
+                    state: structuredClone(state),
+                  });
+                  await safeAfterNode(hooks, {
+                    runId,
+                    workflowId: spec.meta.id,
+                    node,
+                    state: structuredClone(state),
+                    ...(snapshot.executionScope ? { executionScope: snapshot.executionScope } : {}),
+                  });
+                  return await finalizeAndReturn("failed", {
+                    code: dec.abort.code,
+                    nodeId: node.id,
+                    message: dec.abort.message,
+                  });
+                }
+                if (dec?.skipWithOutput) {
+                  nodeOutputs.set(node.id, dec.skipWithOutput);
+                  state.output = dec.skipWithOutput;
+                  state.status = "succeeded";
+                  state.finishedAt = Date.now();
+                  state.durationMs = state.finishedAt - t0;
+                  completedNodes.push(node.id);
+                  progressedSync = true;
+                  stepsTaken += 1;
+                  opts.onEvent?.({
+                    type: "node_done",
+                    nodeId: node.id,
+                    state: structuredClone(state),
+                  });
+                  await safeAfterNode(hooks, {
+                    runId,
+                    workflowId: spec.meta.id,
+                    node,
+                    state: structuredClone(state),
+                    ...(snapshot.executionScope ? { executionScope: snapshot.executionScope } : {}),
+                  });
+                  const okSkip = await checkpoint(true);
+                  if (!okSkip) {
+                    return {
+                      snapshot: (await runStore.getRun(runId)) ?? snapshot,
+                      advanced: true,
+                      completedNodes,
+                      dispatchedNodes,
+                    };
+                  }
+                  continue;
+                }
+                if (dec?.executionScopePatch) {
+                  nodeExecScope = { ...(snapshot.executionScope ?? {}), ...dec.executionScopePatch };
+                }
+                if (dec?.llm) {
+                  nodeLlm = dec.llm;
+                }
+              }
 
               let action: PreparedGenerateAction;
               try {
@@ -970,9 +1165,7 @@ export function createStatelessController(
                     action.address,
                     action.input,
                     {
-                      ...(snapshot.executionScope
-                        ? { executionScope: snapshot.executionScope }
-                        : {}),
+                      ...(nodeExecScope ? { executionScope: nodeExecScope } : {}),
                       clientRequestId,
                       signal: stepAbort.signal,
                       onEvent: (event) => {
@@ -983,14 +1176,12 @@ export function createStatelessController(
                 } else {
                   dispatched = await engineOpts.router.dispatch({
                     ...action.request,
-                    ...(snapshot.executionScope
-                      ? { executionScope: snapshot.executionScope }
-                      : {}),
+                    ...(nodeExecScope ? { executionScope: nodeExecScope } : {}),
                     clientRequestId,
                     ...(runConfig.enabledCapabilityIds
                       ? { enabledCapabilityIds: runConfig.enabledCapabilityIds }
                       : {}),
-                    ...(opts.llm ? { llm: opts.llm } : {}),
+                    ...(nodeLlm ? { llm: nodeLlm } : {}),
                     signal: stepAbort.signal,
                     onEvent: (event) => {
                       opts.onEvent?.({ type: "router_event", nodeId: node.id, event });
@@ -1104,6 +1295,13 @@ export function createStatelessController(
                   nodeId: node.id,
                   state: structuredClone(state),
                 });
+                await safeAfterNode(hooks, {
+                  runId,
+                  workflowId: spec.meta.id,
+                  node,
+                  state: structuredClone(state),
+                  ...(nodeExecScope ? { executionScope: nodeExecScope } : {}),
+                });
               } else if (immediateTask?.status === "unknown") {
                 state.status = "unknown";
                 state.submissionUncertain = true;
@@ -1119,6 +1317,13 @@ export function createStatelessController(
                   type: "node_unknown",
                   nodeId: node.id,
                   state: structuredClone(state),
+                });
+                await safeAfterNode(hooks, {
+                  runId,
+                  workflowId: spec.meta.id,
+                  node,
+                  state: structuredClone(state),
+                  ...(nodeExecScope ? { executionScope: nodeExecScope } : {}),
                 });
                 return await finalizeAndReturn("unknown", {
                   code: state.error.code,
@@ -1142,6 +1347,13 @@ export function createStatelessController(
                   type: "node_failed",
                   nodeId: node.id,
                   state: structuredClone(state),
+                });
+                await safeAfterNode(hooks, {
+                  runId,
+                  workflowId: spec.meta.id,
+                  node,
+                  state: structuredClone(state),
+                  ...(nodeExecScope ? { executionScope: nodeExecScope } : {}),
                 });
                 return await finalizeAndReturn("failed", {
                   code: state.error.code,
@@ -1225,7 +1437,9 @@ export function createStatelessController(
     specOrId: WorkflowSpec | string,
     opts: StartRunOptions = {},
   ): Promise<StartRunResult> {
-    const spec = resolveSpec(specOrId);
+    const spec = await resolveSpecAsync(specOrId, {
+      ...(opts.executionScope ? { executionScope: opts.executionScope } : {}),
+    });
     const validation = validateWorkflowSpec(spec);
     if (!validation.valid || !validation.graph) {
       throw new Error(`工作流静态校验失败：\n- ${validation.issues.join("\n- ")}`);
@@ -1298,10 +1512,17 @@ export function createStatelessController(
           },
         };
         await runStore.saveRun(blockedSnapshot);
-        opts.onEvent?.({ type: "run_done", snapshot: structuredClone(blockedSnapshot) });
+        const snapCopy = structuredClone(blockedSnapshot);
+        opts.onEvent?.({ type: "run_done", snapshot: snapCopy });
+        await safeRunFinished(hooks, {
+          runId: blockedSnapshot.runId,
+          workflowId: blockedSnapshot.workflowId,
+          snapshot: snapCopy,
+          reason: "unknown_guard",
+        });
         return {
           status: "started",
-          snapshot: structuredClone(blockedSnapshot),
+          snapshot: snapCopy,
           advanced: false,
           completedNodes: [],
           dispatchedNodes: [],
@@ -1502,7 +1723,15 @@ export function createStatelessController(
         }
       }
       const saved = await casSave(runStore, next, expectedVer);
-      if (saved) return next;
+      if (saved) {
+        await safeRunFinished(hooks, {
+          runId: next.runId,
+          workflowId: next.workflowId,
+          snapshot: structuredClone(next),
+          reason: "cancel",
+        });
+        return next;
+      }
     }
     return await runStore.getRun(runId);
   }
