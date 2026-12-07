@@ -68,8 +68,9 @@
     "build": "npm run clean && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test test/*.test.ts",
+    "check:portable": "tsx scripts/check-portable.ts",
     "demo": "tsx demo/server.ts",
-    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+    "prepublishOnly": "npm run typecheck && npm test && npm run check:portable && npm run build"
   },
   "peerDependencies": {
     "@miragari/aigc-router": "^0.2.0",

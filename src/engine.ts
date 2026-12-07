@@ -5,7 +5,9 @@ import {
   type CapabilityDef,
   type ListFilter,
   type PollTiming,
+  type SubmitOptions,
   type Task,
+  type TaskScope,
 } from "@miragari/async-exec/core";
 import type { FillSlotsResult, WorkflowCatalog } from "./ai-contract.js";
 import type { ArtifactExtractorRegistry } from "./artifact.js";
@@ -27,6 +29,8 @@ import type {
   WorkflowAsset,
   WorkflowEngineOptions,
   WorkflowEvent,
+  WorkflowLlmAdapter,
+  WorkflowRunListFilter,
   WorkflowRunSnapshot,
   WorkflowSpec,
 } from "./types.js";
@@ -60,6 +64,12 @@ export interface SubmitWorkflowOptions {
   acknowledgeUnknownNodeIds?: string[];
   /** 覆盖单条工作流内部最大并行节点数 */
   maxConcurrency?: number;
+  /** 透传给外层与内层 async-exec 的非敏感租户/渠道作用域（持久化于运行快照，严禁跨租户复用缓存） */
+  executionScope?: TaskScope;
+  /** 本次运行允许内层 router 路由的能力 ID 白名单 */
+  enabledCapabilityIds?: string[];
+  /** 可选单次运行覆盖的 LLM（支持 BYOK LLM） */
+  llm?: WorkflowLlmAdapter;
   /** 透传给 async-exec 的客户端幂等请求 ID */
   clientRequestId?: string;
   /** 可选实时事件监听器（自动绑定至本次 taskId，终态自动解绑） */
@@ -81,6 +91,9 @@ export interface SubmitByIntentOptions {
   onlyNodeId?: string;
   acknowledgeUnknownNodeIds?: string[];
   maxConcurrency?: number;
+  executionScope?: TaskScope;
+  enabledCapabilityIds?: string[];
+  llm?: WorkflowLlmAdapter;
   clientRequestId?: string;
   /** 用于中断前置 AI 填槽（提交到 async-exec 后请通过 cancelTask(taskId) 中止） */
   signal?: AbortSignal;
@@ -148,6 +161,7 @@ export interface AigcWorkflowEngine {
       intent: string;
       assets?: WorkflowAsset[];
       existingSlots?: Record<string, SlotInputValue | undefined>;
+      llm?: WorkflowLlmAdapter;
       signal?: AbortSignal;
       onEvent?: (e: WorkflowEvent) => void;
     },
@@ -184,8 +198,8 @@ export interface AigcWorkflowEngine {
   /** 查询 WorkflowRunStore 中的节点级运行快照 */
   getRun(runId: string): Promise<WorkflowRunSnapshot | undefined>;
 
-  /** 列出 WorkflowRunStore 中的历史运行快照 */
-  listRuns(workflowId?: string): Promise<WorkflowRunSnapshot[]>;
+  /** 列出 WorkflowRunStore 中的历史运行快照（支持按 executionScope 过滤） */
+  listRuns(workflowId?: string, filter?: WorkflowRunListFilter): Promise<WorkflowRunSnapshot[]>;
 }
 
 interface BufferedEventItem {
@@ -204,7 +218,7 @@ function hasObjectSlotValue(slots?: Record<string, SlotInputValue | undefined>):
   if (!slots) return false;
   for (const val of Object.values(slots)) {
     if (val === undefined) continue;
-    if (typeof val === "string") continue;
+    if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") continue;
     if (Array.isArray(val)) {
       if (val.some((item) => typeof item !== "string")) return true;
       continue;
@@ -230,6 +244,7 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
 
   const channels = new Map<string, EventChannel>();
   const registeredCapIds = new Map<string, string>();
+  const llmOverrides = new Map<string, WorkflowLlmAdapter>();
 
   const toRunId = (taskOrRunId: string): string => {
     if (channels.has(taskOrRunId)) return taskOrRunId;
@@ -295,6 +310,11 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
       createWorkflowDriver({
         dagRunner,
         treatOrphanRunningAsUnknown: engineOpts.treatOrphanRunningAsUnknown ?? true,
+        consumeLlmOverride: (id) => {
+          const found = llmOverrides.get(id);
+          llmOverrides.delete(id);
+          return found;
+        },
         onEvent: (runId, event, ctx) => {
           publishEvent(ctx.taskId, runId, ctx.workflowId, event);
         },
@@ -379,8 +399,11 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
       typeof specOrId === "string" &&
       !hasObjectSlotValue(opts.slots) &&
       opts.maxConcurrency === undefined &&
+      opts.enabledCapabilityIds === undefined &&
+      opts.llm === undefined &&
       (isResume || (!opts.onlyNodeId && !opts.acknowledgeUnknownNodeIds?.length));
 
+    let llmOverrideId: string | undefined;
     if (canUseRegisteredCapability) {
       const spec = dagRunner.resolveSpec(specOrId);
       let capId = registeredCapIds.get(spec.meta.id);
@@ -406,6 +429,10 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
     } else {
       const spec = dagRunner.resolveSpec(specOrId);
       address = `wf.execute#${isResume ? "resume" : "run"}`;
+      if (opts.llm) {
+        llmOverrideId = crypto.randomUUID();
+        llmOverrides.set(llmOverrideId, opts.llm);
+      }
       params = {
         spec,
         ...(opts.slots ? { slots: opts.slots } : {}),
@@ -415,15 +442,31 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
           ? { acknowledgeUnknownNodeIds: opts.acknowledgeUnknownNodeIds }
           : {}),
         ...(opts.maxConcurrency !== undefined ? { maxConcurrency: opts.maxConcurrency } : {}),
+        ...(opts.enabledCapabilityIds !== undefined
+          ? { enabledCapabilityIds: opts.enabledCapabilityIds }
+          : {}),
+        ...(llmOverrideId ? { llmOverrideId } : {}),
       };
     }
 
-    const { taskId } = await executor.submit(
-      address,
-      params,
-      opts.clientRequestId ? { clientRequestId: opts.clientRequestId } : undefined,
-    );
+    const submitOpts: SubmitOptions | undefined =
+      opts.clientRequestId || opts.executionScope
+        ? {
+            ...(opts.clientRequestId ? { clientRequestId: opts.clientRequestId } : {}),
+            ...(opts.executionScope ? { scope: opts.executionScope } : {}),
+          }
+        : undefined;
+
+    let taskId: string;
+    try {
+      const res = await executor.submit(address, params, submitOpts);
+      taskId = res.taskId;
+    } catch (err) {
+      if (llmOverrideId) llmOverrides.delete(llmOverrideId);
+      throw err;
+    }
     const task = (await executor.get(taskId))!;
+    if (llmOverrideId && isTerminal(task.status)) llmOverrides.delete(llmOverrideId);
     const runId = task.remoteId ?? `wf_${taskId}`;
 
     if (opts.onEvent && !isTerminal(task.status)) {
@@ -527,6 +570,7 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
         intent: opts.intent,
         assets: opts.assets,
         existingSlots: opts.existingSlots,
+        llm: opts.llm,
         signal: opts.signal,
         onEvent: opts.onEvent,
       });
@@ -542,6 +586,9 @@ export function createWorkflowEngine(engineOpts: WorkflowEngineOptions): AigcWor
         onlyNodeId: opts.onlyNodeId,
         acknowledgeUnknownNodeIds: opts.acknowledgeUnknownNodeIds,
         maxConcurrency: opts.maxConcurrency,
+        executionScope: opts.executionScope,
+        enabledCapabilityIds: opts.enabledCapabilityIds,
+        llm: opts.llm,
         clientRequestId: opts.clientRequestId,
         onEvent: opts.onEvent,
       });

@@ -2,7 +2,9 @@ import { createVault, extractJsonObject, type InputAsset } from "@miragari/aigc-
 import type {
   MissingSlotPrompt,
   ResolvedSlotValue,
+  SlotConstraints,
   SlotInputValue,
+  SlotScalarValue,
   WorkflowAsset,
   WorkflowEvent,
   WorkflowLlmAdapter,
@@ -162,15 +164,45 @@ export function workflowToTool(spec: WorkflowSpec): WorkflowToolDefinition {
     if (slot.label && slot.label !== slot.name) descParts.push(`名称：${slot.label}`);
     if (slot.description) descParts.push(slot.description);
 
-    if (slot.kind === "choice" || slot.kind === "text") {
-      const prop: Record<string, unknown> = { type: "string" };
+    if (slot.kind === "number") {
+      const prop: Record<string, unknown> = {
+        type: slot.constraints?.integer ? "integer" : "number",
+      };
+      if (slot.constraints?.min !== undefined) prop.minimum = slot.constraints.min;
+      if (slot.constraints?.max !== undefined) prop.maximum = slot.constraints.max;
+      if (slot.options?.length && !slot.allowCustom) {
+        prop.enum = slot.options.map((o) => o.value);
+      }
+      if (slot.default !== undefined) prop.default = slot.default;
+      prop.description = descParts.join("。");
+      properties[slot.name] = prop;
+    } else if (slot.kind === "boolean") {
+      const prop: Record<string, unknown> = { type: "boolean" };
+      if (slot.default !== undefined) prop.default = slot.default;
+      prop.description = descParts.join("。");
+      properties[slot.name] = prop;
+    } else if (slot.kind === "choice" || slot.kind === "text") {
+      const optVals = slot.options?.map((o) => o.value) ?? [];
+      const inferredType =
+        slot.kind === "choice" && optVals.length > 0
+          ? optVals.every((v) => typeof v === "number")
+            ? optVals.every((v) => Number.isInteger(v))
+              ? "integer"
+              : "number"
+            : optVals.every((v) => typeof v === "boolean")
+              ? "boolean"
+              : optVals.every((v) => typeof v === "string")
+                ? "string"
+                : undefined
+          : "string";
+      const prop: Record<string, unknown> = inferredType ? { type: inferredType } : {};
       if (slot.options?.length) {
         const optText = slot.options
-          .map((o) => `${o.value}(${o.label}${o.description ? `: ${o.description}` : ""})`)
+          .map((o) => `${String(o.value)}(${o.label}${o.description ? `: ${o.description}` : ""})`)
           .join("；");
         descParts.push(`可选值：${optText}`);
         if (slot.kind === "choice" && !slot.allowCustom) {
-          prop.enum = slot.options.map((o) => o.value);
+          prop.enum = optVals;
         }
       }
       if (slot.default !== undefined) prop.default = slot.default;
@@ -248,14 +280,15 @@ export interface WorkflowUiSlotField {
   label: string;
   description?: string;
   kind: WorkflowSlot["kind"];
-  widget: "textarea" | "select" | "preset-picker" | "media-upload";
+  widget: "textarea" | "select" | "number" | "toggle" | "preset-picker" | "media-upload";
   required: boolean;
-  default?: string;
+  default?: SlotScalarValue;
   allowCustom?: boolean;
   allowUpload?: boolean;
   multiple?: boolean;
   options?: WorkflowSlot["options"];
   presets?: WorkflowSlot["presets"];
+  constraints?: SlotConstraints;
 }
 
 export interface WorkflowUiSchema {
@@ -267,13 +300,17 @@ export interface WorkflowUiSchema {
 }
 
 /**
- * 将 WorkflowSpec 转换为前端无字段映射的插槽表单 Schema（自动识别下拉/预设卡片/上传控件）。
+ * 将 WorkflowSpec 转换为前端无字段映射的插槽表单 Schema（自动识别下拉/数字/开关/预设卡片/上传控件）。
  */
 export function workflowToUiSchema(spec: WorkflowSpec): WorkflowUiSchema {
   const fields: WorkflowUiSlotField[] = spec.slots.map((slot) => {
     let widget: WorkflowUiSlotField["widget"] = "textarea";
     if (slot.kind === "choice") {
       widget = "select";
+    } else if (slot.kind === "number") {
+      widget = "number";
+    } else if (slot.kind === "boolean") {
+      widget = "toggle";
     } else if (slot.kind === "text") {
       widget = "textarea";
     } else if (slot.presets?.length) {
@@ -294,6 +331,7 @@ export function workflowToUiSchema(spec: WorkflowSpec): WorkflowUiSchema {
       ...(slot.multiple !== undefined ? { multiple: slot.multiple } : {}),
       ...(slot.options ? { options: slot.options } : {}),
       ...(slot.presets ? { presets: slot.presets } : {}),
+      ...(slot.constraints ? { constraints: slot.constraints } : {}),
     };
   });
 

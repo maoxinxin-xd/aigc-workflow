@@ -4,7 +4,7 @@ import type {
   RouterEvent,
   RouterTrace,
 } from "@miragari/aigc-router";
-import type { PollTiming, Store } from "@miragari/async-exec/core";
+import type { PollTiming, Store, TaskScope } from "@miragari/async-exec/core";
 import type { WorkflowLlmAdapter } from "./llm/types.js";
 
 export type {
@@ -19,7 +19,8 @@ export type {
 } from "./llm/types.js";
 
 export type WorkflowMediaKind = "image" | "video" | "audio" | "model3d";
-export type SlotKind = "text" | "choice" | WorkflowMediaKind;
+export type SlotScalarValue = string | number | boolean;
+export type SlotKind = "text" | "choice" | "number" | "boolean" | WorkflowMediaKind;
 export type ConstantKind = "text" | WorkflowMediaKind;
 export type OutputKind = "text" | WorkflowMediaKind;
 
@@ -37,7 +38,7 @@ export interface WorkflowAsset {
 }
 
 export interface SlotOption {
-  value: string;
+  value: SlotScalarValue;
   label: string;
   description?: string;
 }
@@ -54,6 +55,9 @@ export interface SlotConstraints {
   maxLength?: number;
   maxItems?: number;
   pattern?: string;
+  min?: number;
+  max?: number;
+  integer?: boolean;
 }
 
 export interface WorkflowSlot {
@@ -64,10 +68,11 @@ export interface WorkflowSlot {
   required?: boolean;
   /**
    * 默认值：
-   * - text / choice：默认字符串
+   * - text / choice：默认字符串（choice 也可为 number / boolean）
+   * - number / boolean：默认数值或布尔值
    * - 媒体槽位：可填 `"preset:<presetId>"` 指向预设素材，或直接填 URL
    */
-  default?: string;
+  default?: SlotScalarValue;
   /** 受限选项（适用于 choice 或带建议值的 text） */
   options?: SlotOption[];
   /** choice 槽位是否允许填写枚举外的自定义值（默认 false） */
@@ -210,6 +215,8 @@ export interface WorkflowSpec {
 /** 外部调用方传入的原始插槽值 */
 export type SlotInputValue =
   | string
+  | number
+  | boolean
   | WorkflowAsset
   | WorkflowAsset[]
   | string[];
@@ -218,6 +225,8 @@ export interface ResolvedSlotValue {
   name: string;
   kind: SlotKind;
   text?: string;
+  /** 保留强类型标量值（number / boolean / choice / text），供 pinned 模板零损还原 */
+  value?: SlotScalarValue;
   assets?: WorkflowAsset[];
   presetId?: string;
 }
@@ -308,6 +317,8 @@ export interface WorkflowRunSnapshot {
   workflowVersion?: string;
   graphHash: string;
   status: WorkflowRunStatus;
+  /** 运行级非敏感租户/渠道作用域（不参与节点内容签名哈希，用于跨租户缓存隔离与续跑沿用） */
+  executionScope?: TaskScope;
   resolvedSlots: Record<string, ResolvedSlotValue>;
   nodes: Record<string, NodeRunState>;
   outputs: Record<string, WorkflowOutputValue>;
@@ -358,10 +369,15 @@ export type ArtifactExtractorFn = (
   fallbackKind: WorkflowMediaKind,
 ) => WorkflowAsset[];
 
+export interface WorkflowRunListFilter {
+  /** 按 executionScope 子集过滤（如 `{ tenantId: "u_1" }`） */
+  scope?: TaskScope;
+}
+
 export interface WorkflowRunStore {
   saveRun(snapshot: WorkflowRunSnapshot): Promise<void> | void;
   getRun(runId: string): Promise<WorkflowRunSnapshot | undefined> | WorkflowRunSnapshot | undefined;
-  listRuns(workflowId?: string): Promise<WorkflowRunSnapshot[]> | WorkflowRunSnapshot[];
+  listRuns(workflowId?: string, filter?: WorkflowRunListFilter): Promise<WorkflowRunSnapshot[]> | WorkflowRunSnapshot[];
   deleteRun(runId: string): Promise<void> | void;
 }
 

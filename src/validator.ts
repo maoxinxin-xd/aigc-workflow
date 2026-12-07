@@ -13,8 +13,16 @@ import type {
 
 const VALID_NODE_TYPES = new Set(["start", "llm", "generate", "end"]);
 const VALID_MEDIA_KINDS = new Set(["image", "video", "audio", "model3d"]);
-const VALID_SLOT_KINDS = new Set(["text", "choice", "image", "video", "audio", "model3d"]);
+const VALID_SLOT_KINDS = new Set(["text", "choice", "number", "boolean", "image", "video", "audio", "model3d"]);
 const VALID_OUTPUT_KINDS = new Set(["text", "image", "video", "audio", "model3d"]);
+
+function isScalarSlotValue(v: unknown): v is string | number | boolean {
+  return typeof v === "string" || (typeof v === "number" && Number.isFinite(v)) || typeof v === "boolean";
+}
+
+function scalarKey(v: string | number | boolean): string {
+  return `${typeof v}:${String(v)}`;
+}
 
 export interface ValidatedGraph {
   nodes: Map<string, WorkflowNode>;
@@ -80,7 +88,7 @@ export function validateWorkflowSpec(spec: unknown): WorkflowValidationResult {
         continue;
       }
       if (!VALID_SLOT_KINDS.has(slot.kind)) {
-        issues.push(`slot「${name}」的 kind 无效：${String(slot.kind)}（允许值：text / choice / image / video / audio / model3d）`);
+        issues.push(`slot「${name}」的 kind 无效：${String(slot.kind)}（允许值：text / choice / number / boolean / image / video / audio / model3d）`);
         continue;
       }
       slotsByName.set(name, slot);
@@ -91,17 +99,30 @@ export function validateWorkflowSpec(spec: unknown): WorkflowValidationResult {
         } else {
           const vals = new Set<string>();
           for (const opt of slot.options) {
-            if (!opt?.value || typeof opt.value !== "string") {
-              issues.push(`slot「${name}」存在缺少 value 的 option`);
-            } else if (vals.has(opt.value)) {
-              issues.push(`slot「${name}」存在重复 option value：「${opt.value}」`);
+            if (!opt || !isScalarSlotValue(opt.value) || (typeof opt.value === "string" && !opt.value)) {
+              issues.push(`slot「${name}」存在缺少或无效 value 的 option`);
+            } else if (vals.has(scalarKey(opt.value))) {
+              issues.push(`slot「${name}」存在重复 option value：「${String(opt.value)}」`);
             } else {
-              vals.add(opt.value);
+              vals.add(scalarKey(opt.value));
             }
           }
-          if (slot.default !== undefined && !slot.allowCustom && !vals.has(slot.default)) {
-            issues.push(`slot「${name}」的 default「${slot.default}」不在 options 范围内`);
+          if (slot.default !== undefined && !slot.allowCustom) {
+            if (!isScalarSlotValue(slot.default) || !vals.has(scalarKey(slot.default))) {
+              issues.push(`slot「${name}」的 default「${String(slot.default)}」不在 options 范围内`);
+            }
           }
+        }
+      } else if (slot.kind === "number") {
+        if (slot.default !== undefined && (typeof slot.default !== "number" || !Number.isFinite(slot.default))) {
+          issues.push(`number 类型 slot「${name}」的 default 必须是有限数字`);
+        }
+        if (slot.constraints?.min !== undefined && slot.constraints?.max !== undefined && slot.constraints.min > slot.constraints.max) {
+          issues.push(`number 类型 slot「${name}」的 constraints.min 不能大于 constraints.max`);
+        }
+      } else if (slot.kind === "boolean") {
+        if (slot.default !== undefined && typeof slot.default !== "boolean") {
+          issues.push(`boolean 类型 slot「${name}」的 default 必须是布尔值`);
         }
       }
 
@@ -582,6 +603,10 @@ function normalizeMediaInput(
     return { assets, presetId: firstPresetId };
   }
 
+  if (typeof raw === "number" || typeof raw === "boolean") {
+    return { error: `插槽「${slot.name}」的媒体值格式无效` };
+  }
+
   const single = resolveSingle(raw);
   if (single.error) return { error: single.error };
   return {
@@ -642,23 +667,102 @@ export function resolveSlotInputs(
       continue;
     }
 
-    if (slot.kind === "text" || slot.kind === "choice") {
+    if (slot.kind === "number") {
+      let num: number;
+      if (typeof raw === "number") {
+        num = raw;
+      } else if (typeof raw === "string" && raw.trim() !== "") {
+        num = Number(raw.trim());
+      } else {
+        errors.push(`插槽「${slot.name}」要求数字值`);
+        continue;
+      }
+      if (!Number.isFinite(num)) {
+        errors.push(`插槽「${slot.name}」的值「${String(raw)}」不是有效数字`);
+        continue;
+      }
+      if (slot.constraints?.integer && !Number.isInteger(num)) {
+        errors.push(`插槽「${slot.name}」要求整数值，当前为 ${num}`);
+        continue;
+      }
+      if (slot.constraints?.min !== undefined && num < slot.constraints.min) {
+        errors.push(`插槽「${slot.name}」不能小于 ${slot.constraints.min}（当前 ${num}）`);
+        continue;
+      }
+      if (slot.constraints?.max !== undefined && num > slot.constraints.max) {
+        errors.push(`插槽「${slot.name}」不能大于 ${slot.constraints.max}（当前 ${num}）`);
+        continue;
+      }
+      if (slot.options?.length && !slot.allowCustom) {
+        const matched = slot.options.find((o) => o.value === num);
+        if (!matched) {
+          errors.push(`插槽「${slot.name}」的值 ${num} 不在允许选项中（可选：${slot.options.map((o) => String(o.value)).join(" / ")}）`);
+          continue;
+        }
+      }
+      resolved[slot.name] = { name: slot.name, kind: "number", value: num, text: String(num) };
+      continue;
+    }
+
+    if (slot.kind === "boolean") {
+      let bool: boolean;
+      if (typeof raw === "boolean") {
+        bool = raw;
+      } else if (typeof raw === "string") {
+        const lower = raw.trim().toLowerCase();
+        if (lower === "true") bool = true;
+        else if (lower === "false") bool = false;
+        else {
+          errors.push(`插槽「${slot.name}」要求布尔值（true / false）`);
+          continue;
+        }
+      } else {
+        errors.push(`插槽「${slot.name}」要求布尔值`);
+        continue;
+      }
+      resolved[slot.name] = { name: slot.name, kind: "boolean", value: bool, text: String(bool) };
+      continue;
+    }
+
+    if (slot.kind === "choice") {
+      if (!isScalarSlotValue(raw)) {
+        errors.push(`插槽「${slot.name}」要求标量值（字符串 / 数字 / 布尔）`);
+        continue;
+      }
+      const normRaw = typeof raw === "string" ? raw.trim() : raw;
+      if (slot.options?.length && !slot.allowCustom) {
+        const matched =
+          slot.options.find((o) => o.value === normRaw) ??
+          slot.options.find((o) => String(o.value) === String(normRaw) || o.label === String(normRaw));
+        if (!matched) {
+          errors.push(
+            `插槽「${slot.name}」的值「${String(normRaw)}」不在允许选项中（可选：${slot.options.map((o) => String(o.value)).join(" / ")}）`,
+          );
+          continue;
+        }
+        resolved[slot.name] = {
+          name: slot.name,
+          kind: "choice",
+          value: matched.value,
+          text: String(matched.value),
+        };
+        continue;
+      }
+      resolved[slot.name] = {
+        name: slot.name,
+        kind: "choice",
+        value: normRaw,
+        text: String(normRaw),
+      };
+      continue;
+    }
+
+    if (slot.kind === "text") {
       if (typeof raw !== "string") {
         errors.push(`插槽「${slot.name}」要求字符串值`);
         continue;
       }
       const val = raw.trim();
-      if (slot.kind === "choice" && slot.options?.length && !slot.allowCustom) {
-        const matched = slot.options.find((o) => o.value === val || o.label === val);
-        if (!matched) {
-          errors.push(
-            `插槽「${slot.name}」的值「${val}」不在允许选项中（可选：${slot.options.map((o) => o.value).join(" / ")}）`,
-          );
-          continue;
-        }
-        resolved[slot.name] = { name: slot.name, kind: slot.kind, text: matched.value };
-        continue;
-      }
       if (slot.constraints?.minLength !== undefined && val.length < slot.constraints.minLength) {
         errors.push(`插槽「${slot.name}」长度不能少于 ${slot.constraints.minLength} 个字符`);
         continue;
@@ -674,7 +778,7 @@ export function resolveSlotInputs(
           continue;
         }
       }
-      resolved[slot.name] = { name: slot.name, kind: slot.kind, text: val };
+      resolved[slot.name] = { name: slot.name, kind: "text", text: val, value: val };
       continue;
     }
 

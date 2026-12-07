@@ -1,4 +1,5 @@
 import { extractJsonObject, type InputAsset, type LlmMessage } from "@miragari/aigc-router";
+import type { TaskScope } from "@miragari/async-exec/core";
 import { fillSlots, WorkflowCatalog, type FillSlotsResult } from "./ai-contract.js";
 import { ArtifactExtractorRegistry, PassthroughAssetStore } from "./artifact.js";
 import { splitCapabilityAddress } from "./bundle-core.js";
@@ -23,9 +24,11 @@ import type {
   WorkflowAsset,
   WorkflowEngineOptions,
   WorkflowEvent,
+  WorkflowLlmAdapter,
   WorkflowMediaKind,
   WorkflowNode,
   WorkflowOutputValue,
+  WorkflowRunListFilter,
   WorkflowRunSnapshot,
   WorkflowRunStatus,
   WorkflowSpec,
@@ -47,6 +50,12 @@ export interface DagRunOptions {
   acknowledgeUnknownNodeIds?: string[];
   /** 最大并行节点数（默认沿用引擎配置） */
   maxConcurrency?: number;
+  /** 本次运行的非敏感租户/渠道作用域（持久化进快照并透传给所有 generate 节点；严禁跨租户复用缓存） */
+  executionScope?: TaskScope;
+  /** 本次运行允许路由的能力白名单（透传给内层 aigc-router） */
+  enabledCapabilityIds?: string[];
+  /** 可选单次运行覆盖的 LLM（同时作用于 llm 节点和 generate 节点路由，支持 BYOK LLM） */
+  llm?: WorkflowLlmAdapter;
   signal?: AbortSignal;
   onEvent?: (event: WorkflowEvent) => void;
 }
@@ -132,13 +141,14 @@ export interface WorkflowDagRunner {
       intent: string;
       assets?: WorkflowAsset[];
       existingSlots?: Record<string, SlotInputValue | undefined>;
+      llm?: WorkflowLlmAdapter;
       signal?: AbortSignal;
       onEvent?: (e: WorkflowEvent) => void;
     },
   ): Promise<FillSlotsResult>;
   runDag(specOrId: WorkflowSpec | string, opts?: DagRunOptions): Promise<DagRunResult>;
   getRun(runId: string): Promise<WorkflowRunSnapshot | undefined>;
-  listRuns(workflowId?: string): Promise<WorkflowRunSnapshot[]>;
+  listRuns(workflowId?: string, filter?: WorkflowRunListFilter): Promise<WorkflowRunSnapshot[]>;
 }
 
 export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): WorkflowDagRunner {
@@ -161,7 +171,9 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
     node: LlmNode,
     ctx: RuntimeRefContext,
     signal: AbortSignal,
+    llmOverride?: WorkflowLlmAdapter,
   ): Promise<{ output: NodeOutput; usage?: NodeRunState["llmUsage"] }> {
+    const activeLlm = llmOverride ?? engineOpts.llm;
     const systemInterp = interpolateTemplate(node.system, ctx);
     const promptInterp = interpolateTemplate(node.prompt, ctx);
     const collectedImages = [...systemInterp.collectedAssets, ...promptInterp.collectedAssets]
@@ -200,14 +212,14 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
     };
 
     const canVision =
-      typeof engineOpts.llm.completeWithImages === "function" &&
-      engineOpts.llm.supportsVision !== false;
+      typeof activeLlm.completeWithImages === "function" &&
+      activeLlm.supportsVision !== false;
 
     const runCall = async (messages: LlmMessage[], firstPrompt: string) => {
       if (collectedImages.length > 0 && messages.length === 1) {
-        if (canVision && engineOpts.llm.completeWithImages) {
+        if (canVision && activeLlm.completeWithImages) {
           try {
-            return await engineOpts.llm.completeWithImages({
+            return await activeLlm.completeWithImages({
               system,
               prompt: firstPrompt,
               images: collectedImages,
@@ -222,7 +234,7 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
               throw err;
             }
             // 上游 Vision 接口拒绝图片格式或拉取失败时，若非 requireVision，自动优雅降级为纯文本继续执行
-            return engineOpts.llm.complete({
+            return activeLlm.complete({
               system,
               messages: [{ role: "user", content: textFallbackPrompt }],
               jsonMode: node.mode === "json",
@@ -239,7 +251,7 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
           );
         }
       }
-      return engineOpts.llm.complete({
+      return activeLlm.complete({
         system,
         messages,
         jsonMode: node.mode === "json",
@@ -307,7 +319,14 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
     throw new Error(`llm 节点「${node.title}」执行失败：${lastError}`);
   }
 
-  const checkCatalogAvailability = (address: string): boolean | undefined => {
+  const checkCatalogAvailability = (
+    address: string,
+    enabledCapabilityIds?: string[],
+  ): boolean | undefined => {
+    const { capabilityId } = splitCapabilityAddress(address);
+    if (enabledCapabilityIds && !enabledCapabilityIds.includes(capabilityId)) {
+      return false;
+    }
     const cat = engineOpts.router.catalog as
       | { resolve?: (addr: string) => unknown; get?: (id: string) => unknown }
       | undefined;
@@ -316,7 +335,6 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
       return Boolean(cat.resolve(address));
     }
     if (typeof cat.get === "function") {
-      const { capabilityId } = splitCapabilityAddress(address);
       return Boolean(cat.get(capabilityId));
     }
     return undefined;
@@ -329,6 +347,11 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
     workflowId: string,
     signal: AbortSignal,
     onEvent?: (event: WorkflowEvent) => void,
+    runCtx?: {
+      executionScope?: TaskScope;
+      enabledCapabilityIds?: string[];
+      llm?: WorkflowLlmAdapter;
+    },
   ): Promise<{
     status: "succeeded" | "failed" | "unknown";
     output?: NodeOutput;
@@ -344,10 +367,10 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
     let usePinned = Boolean(node.pinned);
 
     if (node.pinned) {
-      const available = checkCatalogAvailability(node.pinned.address);
+      const available = checkCatalogAvailability(node.pinned.address, runCtx?.enabledCapabilityIds);
       if (available === false) {
         const { capabilityId } = splitCapabilityAddress(node.pinned.address);
-        const reason = `当前环境未注册 pinned 能力「${node.pinned.address}」（capabilityId=${capabilityId}）`;
+        const reason = `当前环境未注册或未授权 pinned 能力「${node.pinned.address}」（capabilityId=${capabilityId}）`;
         if (engineOpts.strictPin) {
           return {
             status: "failed",
@@ -383,6 +406,11 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
       const resolvedInput = resolvePinnedTemplate(node.pinned.inputTemplate, ctx) as Record<string, unknown>;
       runResult = await engineOpts.router.replay(node.pinned.address, resolvedInput, {
         ...(node.waitTimeoutMs ? { waitTimeoutMs: node.waitTimeoutMs } : {}),
+        ...(runCtx?.executionScope ? { executionScope: runCtx.executionScope } : {}),
+        signal,
+        onEvent: (event) => {
+          onEvent?.({ type: "router_event", nodeId: node.id, event });
+        },
       });
     } else {
       const promptInterp = interpolateTemplate(node.prompt, ctx);
@@ -429,7 +457,7 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
 
       // 降级后如果原 node.target 同样不可用，则忽略失效 target，交给 router 按语义动态选型
       const effectiveTarget =
-        node.target && (!pinFallback || checkCatalogAvailability(node.target) !== false)
+        node.target && (!pinFallback || checkCatalogAvailability(node.target, runCtx?.enabledCapabilityIds) !== false)
           ? node.target
           : undefined;
 
@@ -454,6 +482,9 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
         allowPromptRewrite: node.allowPromptRewrite ?? false,
         ...(node.allowFallback !== undefined ? { allowFallback: node.allowFallback } : {}),
         ...(node.waitTimeoutMs ? { waitTimeoutMs: node.waitTimeoutMs } : {}),
+        ...(runCtx?.executionScope ? { executionScope: runCtx.executionScope } : {}),
+        ...(runCtx?.enabledCapabilityIds ? { enabledCapabilityIds: runCtx.enabledCapabilityIds } : {}),
+        ...(runCtx?.llm ? { llm: runCtx.llm } : {}),
         signal,
         onEvent: (event) => {
           onEvent?.({ type: "router_event", nodeId: node.id, event });
@@ -566,6 +597,23 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
         ? await runStore.getRun(opts.resumeFrom)
         : opts.resumeFrom;
 
+    // 多租户缓存硬隔离：禁止租户 B 通过 resumeFrom 复用租户 A 的私有节点产物缓存
+    if (
+      previousSnapshot?.executionScope?.tenantId &&
+      opts.executionScope?.tenantId &&
+      previousSnapshot.executionScope.tenantId !== opts.executionScope.tenantId
+    ) {
+      throw new Error(
+        `跨租户 resumeFrom 被拒绝：历史运行「${previousSnapshot.runId}」归属租户「${previousSnapshot.executionScope.tenantId}」，当前请求租户为「${opts.executionScope.tenantId}」`,
+      );
+    }
+
+    const effectiveScope = opts.executionScope
+      ? { ...opts.executionScope }
+      : previousSnapshot?.executionScope
+        ? { ...previousSnapshot.executionScope }
+        : undefined;
+
     const signatures = computeNodeSignatures(spec, resolvedSlots);
     const reconciled = reconcileRunSnapshot(spec, resolvedSlots, previousSnapshot);
     const ackUnknown = new Set(opts.acknowledgeUnknownNodeIds ?? []);
@@ -580,6 +628,7 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
           workflowVersion: spec.meta.version,
           graphHash: computeGraphHash(spec),
           status: "unknown",
+          ...(effectiveScope ? { executionScope: effectiveScope } : {}),
           resolvedSlots,
           nodes: reconciled,
           outputs: {},
@@ -619,6 +668,7 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
       workflowVersion: spec.meta.version,
       graphHash: computeGraphHash(spec),
       status: "running",
+      ...(effectiveScope ? { executionScope: effectiveScope } : {}),
       resolvedSlots,
       nodes: {},
       outputs: {},
@@ -757,7 +807,7 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
         }
 
         if (node.type === "llm") {
-          const res = await executeLlmNode(node, ctx, internalAbort.signal);
+          const res = await executeLlmNode(node, ctx, internalAbort.signal, opts.llm);
           nodeOutputs.set(node.id, res.output);
           state.output = res.output;
           state.llmUsage = res.usage;
@@ -783,6 +833,11 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
           spec.meta.id,
           internalAbort.signal,
           opts.onEvent,
+          {
+            ...(effectiveScope ? { executionScope: effectiveScope } : {}),
+            ...(opts.enabledCapabilityIds ? { enabledCapabilityIds: opts.enabledCapabilityIds } : {}),
+            ...(opts.llm ? { llm: opts.llm } : {}),
+          },
         );
         state.address = genRes.address;
         state.taskId = genRes.taskId;
@@ -946,7 +1001,7 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
       const spec = resolveSpec(specOrId);
       return fillSlots({
         spec,
-        llm: engineOpts.llm,
+        llm: opts.llm ?? engineOpts.llm,
         intent: opts.intent,
         assets: opts.assets,
         existingSlots: opts.existingSlots,
@@ -961,8 +1016,8 @@ export function createWorkflowDagRunner(engineOpts: WorkflowEngineOptions): Work
       return runStore.getRun(runId);
     },
 
-    async listRuns(workflowId?: string) {
-      return runStore.listRuns(workflowId);
+    async listRuns(workflowId?: string, filter?: WorkflowRunListFilter) {
+      return runStore.listRuns(workflowId, filter);
     },
   };
 }

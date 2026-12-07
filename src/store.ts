@@ -1,9 +1,19 @@
+import type { TaskScope } from "@miragari/async-exec/core";
 import type {
   WorkflowLibraryStore,
+  WorkflowRunListFilter,
   WorkflowRunSnapshot,
   WorkflowRunStore,
   WorkflowSpec,
 } from "./types.js";
+
+function matchesRunScope(actual: TaskScope | undefined, filterScope: TaskScope | undefined): boolean {
+  if (!filterScope) return true;
+  const entries = Object.entries(filterScope);
+  if (!entries.length) return true;
+  if (!actual) return false;
+  return entries.every(([k, v]) => actual[k] === v);
+}
 
 export class MemoryRunStore implements WorkflowRunStore {
   private readonly runs = new Map<string, WorkflowRunSnapshot>();
@@ -17,9 +27,9 @@ export class MemoryRunStore implements WorkflowRunStore {
     return found ? structuredClone(found) : undefined;
   }
 
-  listRuns(workflowId?: string): WorkflowRunSnapshot[] {
+  listRuns(workflowId?: string, filter?: WorkflowRunListFilter): WorkflowRunSnapshot[] {
     const all = [...this.runs.values()].filter(
-      (r) => !workflowId || r.workflowId === workflowId,
+      (r) => (!workflowId || r.workflowId === workflowId) && matchesRunScope(r.executionScope, filter?.scope),
     );
     all.sort((a, b) => b.updatedAt - a.updatedAt);
     return all.map((r) => structuredClone(r));

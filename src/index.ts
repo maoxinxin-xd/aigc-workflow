@@ -12,6 +12,18 @@ export {
 } from "./engine.js";
 export { pinNodeFromSnapshot } from "./runner.js";
 export {
+  inspectPinCandidates,
+  templatizePinnedNode,
+  unpinNode,
+  validatePinnedWorkflow,
+  type ExposePinFieldOption,
+  type PinCandidateReport,
+  type PinFieldCandidate,
+  type PinnedValidationIssue,
+  type PinnedWorkflowValidationResult,
+  type TemplatizePinnedNodeOptions,
+} from "./pin.js";
+export {
   planWorkflow,
   type PlanWorkflowOptions,
   type PlanWorkflowResult,
@@ -135,6 +147,7 @@ export type {
   SlotKind,
   SlotOption,
   SlotPreset,
+  SlotScalarValue,
   StartNode,
   WorkflowAsset,
   WorkflowConstant,
@@ -148,6 +161,7 @@ export type {
   WorkflowNode,
   WorkflowOutputDef,
   WorkflowOutputValue,
+  WorkflowRunListFilter,
   WorkflowRunSnapshot,
   WorkflowRunStatus,
   WorkflowRunStore,

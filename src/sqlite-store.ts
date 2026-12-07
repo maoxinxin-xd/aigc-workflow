@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import type {
   WorkflowLibraryStore,
+  WorkflowRunListFilter,
   WorkflowRunSnapshot,
   WorkflowRunStore,
   WorkflowSpec,
@@ -91,7 +92,7 @@ export class SqliteWorkflowStore implements WorkflowRunStore, WorkflowLibrarySto
     return JSON.parse(row.snapshot_json) as WorkflowRunSnapshot;
   }
 
-  listRuns(workflowId?: string): WorkflowRunSnapshot[] {
+  listRuns(workflowId?: string, filter?: WorkflowRunListFilter): WorkflowRunSnapshot[] {
     const rows = workflowId
       ? (this.db
           .prepare(
@@ -101,7 +102,13 @@ export class SqliteWorkflowStore implements WorkflowRunStore, WorkflowLibrarySto
       : (this.db
           .prepare("SELECT snapshot_json FROM workflow_runs ORDER BY updated_at DESC")
           .all() as Array<{ snapshot_json: string }>);
-    return rows.map((r) => JSON.parse(r.snapshot_json) as WorkflowRunSnapshot);
+    const parsed = rows.map((r) => JSON.parse(r.snapshot_json) as WorkflowRunSnapshot);
+    const scopeEntries = filter?.scope ? Object.entries(filter.scope) : [];
+    if (!scopeEntries.length) return parsed;
+    return parsed.filter((snap) => {
+      if (!snap.executionScope) return false;
+      return scopeEntries.every(([k, v]) => snap.executionScope?.[k] === v);
+    });
   }
 
   deleteRun(runId: string): void {

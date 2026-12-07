@@ -19,6 +19,7 @@ import { INTERNAL_DAG_RUNNER, type WorkflowDagRunner } from "./runner.js";
 import type {
   SlotInputValue,
   WorkflowEvent,
+  WorkflowLlmAdapter,
   WorkflowRunSnapshot,
   WorkflowRunStatus,
   WorkflowSpec,
@@ -46,6 +47,10 @@ export interface WorkflowDriverSubmitExecution {
   acknowledgeUnknownNodeIds?: unknown;
   /** 单条工作流内部最大并发节点数（数值或模板字符串） */
   maxConcurrency?: number | string;
+  /** 本次运行允许路由的能力白名单（字符串数组或模板字符串） */
+  enabledCapabilityIds?: unknown;
+  /** @internal 单次运行临时 LLM 覆写引用 ID（由 createWorkflowEngine 内部注入，避免非序列化函数落库） */
+  llmOverrideId?: string;
 }
 
 export interface WorkflowDriverPollExecution {
@@ -105,6 +110,8 @@ export interface WorkflowDriverOptions {
    * - false：视为外部/多进程 worker 正在执行，继续正常轮询。
    */
   treatOrphanRunningAsUnknown?: boolean;
+  /** @internal 供 createWorkflowEngine 消费单次运行的 LLM 覆写对象 */
+  consumeLlmOverride?: (id: string) => WorkflowLlmAdapter | undefined;
 }
 
 export interface WorkflowCapabilityOptions {
@@ -499,6 +506,16 @@ export function createExecuteWorkflowCapability(
           minimum: 1,
           description: "可选：覆盖单条工作流内部最大并行节点数",
         },
+        enabledCapabilityIds: {
+          type: "array",
+          items: { type: "string", minLength: 1 },
+          description: "可选：覆盖本次运行允许路由的能力 ID 白名单",
+        },
+        llmOverrideId: {
+          type: "string",
+          minLength: 1,
+          description: "内部字段：单次运行临时 LLM 覆写引用",
+        },
       },
     },
     ...(scenarios ? { scenarios } : {}),
@@ -509,6 +526,8 @@ export function createExecuteWorkflowCapability(
         slots: "{{input.slots?}}",
         onlyNodeId: "{{input.onlyNodeId?}}",
         maxConcurrency: "{{input.maxConcurrency?}}",
+        enabledCapabilityIds: "{{input.enabledCapabilityIds?}}",
+        llmOverrideId: "{{input.llmOverrideId?}}",
         ...(includeResume
           ? {
               resumeFrom: "{{input.resumeFrom?}}",
@@ -612,6 +631,8 @@ export function createWorkflowDriver(opts: WorkflowDriverOptions): Driver {
           "onlyNodeId",
           "acknowledgeUnknownNodeIds",
           "maxConcurrency",
+          "enabledCapabilityIds",
+          "llmOverrideId",
         ]);
         for (const k of Object.keys(submit)) {
           if (!allowedSubmit.has(k)) {
@@ -787,6 +808,13 @@ export function createWorkflowDriver(opts: WorkflowDriverOptions): Driver {
       const ackIds = Array.isArray(rendered.acknowledgeUnknownNodeIds)
         ? rendered.acknowledgeUnknownNodeIds.filter((x): x is string => typeof x === "string")
         : undefined;
+      const enabledCaps = Array.isArray(rendered.enabledCapabilityIds)
+        ? rendered.enabledCapabilityIds.filter((x): x is string => typeof x === "string")
+        : undefined;
+      const llmOverride =
+        typeof rendered.llmOverrideId === "string" && rendered.llmOverrideId.trim()
+          ? opts.consumeLlmOverride?.(rendered.llmOverrideId)
+          : undefined;
 
       // 3. 后台非阻塞启动 DAG，立刻返回 runId 作为 remoteId
       const runId = opts.makeRunId ? opts.makeRunId(ctx) : `wf_${ctx.taskId}`;
@@ -815,6 +843,9 @@ export function createWorkflowDriver(opts: WorkflowDriverOptions): Driver {
         .runDag(spec, {
           runId,
           slots,
+          ...(ctx.scope ? { executionScope: ctx.scope } : {}),
+          ...(enabledCaps ? { enabledCapabilityIds: enabledCaps } : {}),
+          ...(llmOverride ? { llm: llmOverride } : {}),
           ...(typeof rendered.resumeFrom === "string" && rendered.resumeFrom.trim()
             ? { resumeFrom: rendered.resumeFrom }
             : {}),

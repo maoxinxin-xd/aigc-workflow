@@ -2,6 +2,19 @@
 
 All notable changes to `@miragari/aigc-workflow` will be documented in this file.
 
+## [0.4.0] - 2026-12-07
+
+### Added
+- **Multi-tenant / BYOK scope passthrough & cache isolation (`src/engine.ts`, `src/driver.ts`, `src/runner.ts`, `src/store.ts`, `src/sqlite-store.ts`)**:
+  - `SubmitWorkflowOptions`, `SubmitByIntentOptions`, and `DagRunOptions` accept `executionScope?: TaskScope`, `enabledCapabilityIds?: string[]`, and per-run `llm?: WorkflowLlmAdapter` override.
+  - `WorkflowRunSnapshot.executionScope` persists non-sensitive scope (excluded from `computeNodeSignatures()`), flows into outer `async-exec` `Executor` and every inner `generate` node's `router.run()` / `router.replay()`, and enforces strict cross-tenant `resumeFrom` isolation when `tenantId` differs.
+  - `WorkflowRunStore.listRuns(workflowId?, filter?)` supports subset filtering by `executionScope`.
+- **Dynamic exploration → pinned 0-LLM template closed loop (`src/pin.ts`, `src/refs.ts`, `src/validator.ts`, `src/ai-contract.ts`)**:
+  - `WorkflowSlot` supports `number` and `boolean` kinds, typed `SlotOption.value` / `default` (`string | number | boolean`), and numeric `SlotConstraints` (`min`, `max`, `integer`), reflected across `resolveSlotInputs()`, `workflowToTool()`, `workflowToUiSchema()`, and `workflowToCapability()`.
+  - `resolvePinnedTemplate()` preserves raw scalar types (`number` / `boolean` / `string` / media URL arrays) on single-reference values and supports optional references (`{{start.slots.seed?}}`) that omit missing keys/items cleanly.
+  - Added browser-portable node templatization toolkit (`src/pin.ts`): `inspectPinCandidates()`, `templatizePinnedNode()` (auto-rebinds upstream refs, strips scenario `fixed` fields, applies `fixedValues` and promotes `exposeFields` into typed `WorkflowSlot`s with validated enums), `unpinNode()`, and `validatePinnedWorkflow()` (zero-cost pre-release static sweep across defaults, all enum options, and omitted optional slots).
+- **Portable browser gate**: added `npm run check:portable` to `prepublishOnly` verifying `.`, `./driver`, and `./llm` remain zero `node:*`.
+
 ## [0.3.0] - 2026-12-04
 
 ### Changed
