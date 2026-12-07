@@ -73,13 +73,13 @@
     "prepublishOnly": "npm run typecheck && npm test && npm run check:portable && npm run build"
   },
   "peerDependencies": {
-    "@miragari/aigc-router": "^0.2.0",
-    "@miragari/async-exec": "^0.4.0"
+    "@miragari/aigc-router": "^0.3.0",
+    "@miragari/async-exec": "^0.5.0"
   },
   "devDependencies": {
-    "@miragari/aigc-capabilities": "^0.2.0",
-    "@miragari/aigc-router": "^0.2.0",
-    "@miragari/async-exec": "^0.4.0",
+    "@miragari/aigc-capabilities": "^0.2.1",
+    "@miragari/aigc-router": "^0.3.0",
+    "@miragari/async-exec": "^0.5.0",
     "@types/node": "^22.10.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"
