@@ -1,0 +1,79 @@
+{
+  "name": "@miragari/aigc-workflow",
+  "version": "0.6.0",
+  "description": "AI-First 多步 AIGC 工作流引擎：统一 WorkflowSpec JSON 协议、一句话动态规划与改图、DAG 并发调度、节点签名缓存、unknown 防双扣熔断，以及面向 Agent/插件的插槽契约与自动填槽。AI-First multi-step AIGC workflow engine with DAG execution, content-hashed caching, unknown-submission guard, and agent-ready slot contracts.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/maoxinxin-xd/aigc-workflow.git"
+  },
+  "homepage": "https://github.com/maoxinxin-xd/aigc-workflow#readme",
+  "bugs": {
+    "url": "https://github.com/maoxinxin-xd/aigc-workflow/issues"
+  },
+  "keywords": [
+    "aigc",
+    "workflow",
+    "dag",
+    "ai-first",
+    "aigc-router",
+    "async-exec",
+    "aigc-capabilities",
+    "agentic",
+    "pipeline",
+    "mcp",
+    "llm"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "sideEffects": false,
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    },
+    "./llm": {
+      "types": "./dist/src/llm/index.d.ts",
+      "default": "./dist/src/llm/index.js"
+    },
+    "./sqlite": {
+      "types": "./dist/src/sqlite-store.d.ts",
+      "default": "./dist/src/sqlite-store.js"
+    },
+    "./pg": {
+      "types": "./dist/src/pg-store.d.ts",
+      "default": "./dist/src/pg-store.js"
+    },
+    "./driver": {
+      "types": "./dist/src/driver.d.ts",
+      "default": "./dist/src/driver.js"
+    },
+    "./bundle": {
+      "types": "./dist/src/bundle.d.ts",
+      "default": "./dist/src/bundle.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.tsbuildinfo",
+    "README.md",
+    "README.en.md",
+    "CHANGELOG.md",
+    "AGENTS.md",
+    "LICENSE"
+  ],
+  "peerDependencies": {
+    "@miragari/aigc-router": "^0.5.0",
+    "@miragari/async-exec": "^0.6.0"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "gitHead": "a3491f3a8511c2a4dcd25beec96126a02f66a580"
+}
