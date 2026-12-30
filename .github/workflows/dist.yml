@@ -1,0 +1,73 @@
+name: GitHub 快速通道
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-dist
+  cancel-in-progress: false
+
+jobs:
+  dist:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: npm ci --no-audit --no-fund
+      - run: npm run prepublishOnly
+      - name: 按 npm 文件清单提取构建产物
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/package"
+          mkdir "$out"
+          archive=$(npm pack --ignore-scripts --silent --pack-destination "$RUNNER_TEMP")
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$out" --strip-components=1
+          cd "$out"
+          node --input-type=commonjs <<'JS'
+          const fs = require('node:fs');
+          const pkg = require('./package.json');
+          for (const entry of [pkg.main, pkg.types, ...Object.values(pkg.bin ?? {})]) {
+            fs.accessSync(entry);
+          }
+          // Git 安装直接使用构建结果，不在使用者的机器上安装开发工具或重新编译。
+          delete pkg.scripts;
+          delete pkg.devDependencies;
+          pkg.gitHead = process.env.GITHUB_SHA;
+          fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+          JS
+      - name: 仅在源提交仍为 main 最新版本时快进 dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/package"
+          git init -q -b dist
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git config credential.helper '!gh auth git-credential'
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          if [[ -n "$(git ls-remote origin refs/heads/dist)" ]]; then
+            git fetch --depth=1 origin refs/heads/dist
+            git reset --mixed FETCH_HEAD
+          fi
+          git add -f -A
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -q -m "build: $GITHUB_SHA"
+          main=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          if [[ "$main" != "$GITHUB_SHA" ]]; then
+            echo "main 已更新，跳过旧提交。"
+            exit 0
+          fi
+          git push origin HEAD:refs/heads/dist

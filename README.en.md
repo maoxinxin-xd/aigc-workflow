@@ -40,6 +40,14 @@ Layer 1 · Execution Base  @miragari/async-exec (inner Executor) + @miragari/aig
 npm install @miragari/aigc-workflow @miragari/aigc-router @miragari/async-exec @miragari/aigc-capabilities
 ```
 
+### GitHub builds
+
+```bash
+pnpm add "@miragari/aigc-workflow@github:maoxinxin-xd/aigc-workflow#dist"
+```
+
+After each push to `main`, GitHub Actions runs the release checks and publishes the compiled package to [`dist`](https://github.com/maoxinxin-xd/aigc-workflow/tree/dist). Failed checks leave the previous build in place. Install peer dependencies as described above. Update the dependency explicitly and commit the lockfile to pick up a newer build. The package’s `gitHead` identifies its source commit. Stable npm releases remain independent.
+
 ## Quick Start
 
 ```ts
