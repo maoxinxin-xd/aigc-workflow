@@ -78,8 +78,8 @@
     "prepublishOnly": "npm run typecheck && npm test && npm run check:portable && npm run build"
   },
   "peerDependencies": {
-    "@miragari/aigc-router": "^0.5.0",
-    "@miragari/async-exec": "^0.6.0"
+    "@miragari/aigc-router": "^0.5.0 || ^0.6.0",
+    "@miragari/async-exec": "^0.6.0 || ^0.7.0"
   },
   "devDependencies": {
     "@miragari/aigc-capabilities": "^0.2.1",
