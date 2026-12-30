@@ -68,12 +68,12 @@
     "LICENSE"
   ],
   "peerDependencies": {
-    "@miragari/aigc-router": "^0.5.0",
-    "@miragari/async-exec": "^0.6.0"
+    "@miragari/aigc-router": "^0.5.0 || ^0.6.0",
+    "@miragari/async-exec": "^0.6.0 || ^0.7.0"
   },
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
   },
-  "gitHead": "a3491f3a8511c2a4dcd25beec96126a02f66a580"
+  "gitHead": "ae76223ac2e4c636be19673f5ab593cf41bc6160"
 }
